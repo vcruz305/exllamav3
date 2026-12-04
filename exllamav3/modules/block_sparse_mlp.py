@@ -23,6 +23,7 @@ from ..util.tensor import g_tensor_cache, buffered_interleaved_arange
 from .block_sparse_mlp_routing import (
     RoutingCFG, ROUTING_ACT_SIGMOID, ROUTING_ACT_SQRTSP, _gate_t,
     routing_std, routing_std_bias, routing_ds3, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
+    DS3_ROUTER_FP32,
 )
 
 # Row capacity of the fused MoE kernel's per-group temp buffers (experts with more assigned
@@ -84,6 +85,13 @@ MAX_BSZN = 8  # must match MAX_BSZN in exllamav3_ext/libtorch/blocksparse_mlp.h
 _COOP_MIXEDK_ENV = os.environ.get("EXL3_MOE_COOP_MIXEDK")
 COOP_MIXEDK = _COOP_MIXEDK_ENV == "1"
 COOPMK_PLAN = int(os.environ.get("EXL3_COOPMK_PLAN", "3"))
+# Shared expert folded into CoopMK (default off). A plain-SiLU mixed-K layer whose single EXL3 shared
+# GatedMLP matches the routed expert dims takes the shared expert as expert index E = num_experts: its gate / up /
+# down pointers and bitrate codes are appended to the CoopMK tables, and each call appends the slot (E, 1.0) to sel
+# / rw, so the shared output joins the kernel's fp32 routed sum unscaled. The caller then skips the separate shared
+# GatedMLP forward and its residual add. The summation order differs from the separate path, so outputs are not
+# bit-identical. 0 keeps the previous tables, launches and shared-expert path exactly.
+COOP_SHARED = os.environ.get("EXL3_MOE_COOP_SHARED", "0") == "1"
 # silu_softcap (Inkling-2) layers take the fused decode kernels by default on every GPU: CoopMK for the
 # unified mixed-K layers, the non-MK coop kernels (BC_BlockSparseMLP.run_bszN) for the uniform-K ones.
 # Without them those layers run the per-expert Python path at decode. EXL3_MOE_SOFTCAP_COOP=0 turns both
@@ -94,6 +102,11 @@ SOFTCAP_COOP = os.environ.get("EXL3_MOE_SOFTCAP_COOP", "1") != "0"
 # in one C++ call per layer, bitrates read on the device. Used for the one-row decode calls of silu_softcap layers
 # that qualify (_moe_row_setup, built on the first such call). EXL3_MOE_ROW=0 restores the previous paths.
 MOE_ROW = os.environ.get("EXL3_MOE_ROW", "1") != "0"
+# EXL3_MOE_ROW_SILU=1 (default off until compiled and parity-verified): the one-row device MoE also binds
+# plain-SiLU routed experts (MiniCPM5 MoE). Activation is silu(gate) * up with no caps (exl3_moe_row.cu plain mode,
+# cap = 0); shared experts run beside the kernel and are added on the Python side. Ignored when
+# EXL3_DS3_ROUTER_FP32=1, because the kernel's own router is the half-input router.
+MOE_ROW_SILU = os.environ.get("EXL3_MOE_ROW_SILU", "0") == "1"
 # Call arguments that take the general path (captures, all-expert or sensitivity passes, TP warmup, autosplit)
 _MOE_ROW_BLOCKERS = ("capture_qmaps", "capture_sens", "activate_all_experts", "autosplit_measure", "tp_warmup")
 
@@ -155,6 +168,11 @@ def _coopmk_code(K):
     if f in (1.5, 2.5, 3.5):
         return 8 + int(f)
     return None
+
+
+def _coopmk_append_ptr(table, ptr, device):
+    """A CoopMK pointer table with one entry appended: the folded shared expert at index num_experts (P4)"""
+    return torch.cat((table, torch.tensor([ptr], dtype = torch.long, device = device)))
 
 
 def _mixedk_k2(K):
@@ -599,6 +617,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.bc_sh_exp = False
         self.coopmk = None
         self.coopmk_out = None
+        self.coopmk_has_shared = False
+        self.coopmk_sel_sh = None
+        self.coopmk_rw_sh = None
         self.moe_row = None
         self.moe_row_out = None
         self.moe_row_tried = False
@@ -980,12 +1001,60 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self._coopmk_setup()
 
 
+    def _coopmk_shared_lins(self, Hi, I, Ho):
+        """The shared expert's (gate, up, down) Linears when it folds into CoopMK as expert E (P4, EXL3_MOE_COOP_SHARED=1),
+        else None. Folding needs a plain-SiLU routed layer and shared GatedMLP with one slice, EXL3 projections
+        that match the routed expert widths (Hi -> I -> Ho), the routed codebook and no bias, and a K code the kernels
+        cover. It also needs nothing that would apply to the routed sum alone: no shared sigmoid gate, no post norm
+        on the shared or routed output, no pre norm or latent projection, no alternate residual channel and no
+        activation caps"""
+        if not COOP_SHARED or not self.gated or self.activation_fn != "silu":
+            return None
+        se = self.shared_experts
+        if not isinstance(se, GatedMLP) or self.shared_gate is not None or self.shared_experts_post_norm is not None:
+            return None
+        if (self.routed_pre_norm is not None or self.routed_post_norm is not None or self.latent_in is not None
+                or self.latent_out is not None or self.alt_residual_channel):
+            return None
+        if float(self.act_limit or 0.0) != 0.0 or float(self.act_limit2 or 0.0) != 0.0:
+            return None
+        if se.activation_fn != "silu" or float(se.act_limit or 0.0) != 0.0 or getattr(se, "interm_div", 1.0) != 1.0:
+            return None
+        if len(se.gates) != 1 or len(se.ups) != 1 or len(se.downs) != 1:
+            return None
+        g, u, d = se.gates[0], se.ups[0], se.downs[0]
+        for l in (g, u, d):
+            if l.quant_type != "exl3" or l.inner is None or l.inner.bias is not None:
+                return None
+            if _coopmk_code(l.inner.K) is None:
+                return None
+            if bool(l.inner.mcg) != bool(self.mixedk_mcg) or bool(l.inner.mul1) != bool(self.mixedk_mul1):
+                return None
+        if d.trim_padded_out and d.out_features != d.out_features_unpadded:
+            return None
+        if (g.in_features, u.in_features, g.out_features, u.out_features) != (Hi, Hi, I, I):
+            return None
+        if d.in_features != I or d.out_features != Ho:
+            return None
+        return g, u, d
+
+    def _coopmk_fold_now(self, params, bsz) -> bool:
+        """Whether this call's CoopMK launch carries the folded shared expert: the layer folded at setup, the call is a
+        decode / verify shape (bsz <= MAX_BSZN, the kernel's scratch bound), the layer is not split across TP ranks (the
+        shared expert is then placed on one rank only), and no calibration or measurement pass reads the shared
+        GatedMLP's own output (the same blockers as the one-row MoE path)"""
+        return bool(self.coopmk_has_shared and bsz <= MAX_BSZN and not self.tp_reduce
+                    and not any(k in params for k in _MOE_ROW_BLOCKERS))
+
     def _coopmk_setup(self):
         """Bind the cooperative runtime-K decode kernels to this unified mixed-K layer
         (EXL3_MOE_COOP_MIXEDK=1, default on sm_121). self.coopmk stays None, and the layer keeps the
         unified mixed-K path, whenever the layer is outside what the kernels implement"""
         self.coopmk = None
         self.coopmk_out = None
+        self.coopmk_has_shared = False
+        self.coopmk_sel_sh = None
+        self.coopmk_rw_sh = None
         if not getattr(self, "mixedk_unified", False):
             return
         if not _coop_mixedk_enabled(self.device, self.activation_fn):
@@ -1005,7 +1074,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         Hi = self.ups[0].in_features
         I = self.intermediate_size_padded
         Ho = self.downs[0].out_features
-        slots = MAX_BSZN * self.num_experts_per_tok
+        # P4: the shared expert becomes expert E = num_experts when it qualifies (_coopmk_shared_lins) and the one
+        # extra slot per row still fits the kernel's 256-slot bound; otherwise the tables stay routed-only
+        fold = self._coopmk_shared_lins(Hi, I, Ho)
+        if fold is not None and MAX_BSZN * (self.num_experts_per_tok + 1) > 256:
+            fold = None
+        slots = MAX_BSZN * (self.num_experts_per_tok + (1 if fold is not None else 0))
         if Hi % 128 or I % 128 or Ho % 128 or H > Ho or H > Hi or slots > 256:
             return
         m = _coopmk_module()
@@ -1018,13 +1092,26 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         ctr.zero_()
         out = buf((MAX_BSZN, H), torch.float, "coopmk_out")
         k_tab = lambda ls: torch.tensor([_coopmk_code(l.inner.K) for l in ls], dtype = torch.int32)
+        gates, ups, downs = self.gates, self.ups, self.downs
+        ptrs = [self.mixedk_ptrs_gate_trellis, self.mixedk_ptrs_gate_suh, self.mixedk_ptrs_gate_svh,
+                self.mixedk_ptrs_up_trellis, self.mixedk_ptrs_up_suh, self.mixedk_ptrs_up_svh,
+                self.mixedk_ptrs_down_trellis, self.mixedk_ptrs_down_suh, self.mixedk_ptrs_down_svh]
+        if fold is not None:
+            # Expert E = num_experts: the shared gate, up and down (trellis, suh, svh each) join every table at index E
+            sg, su, sd = fold
+            gates, ups, downs = gates + [sg], ups + [su], downs + [sd]
+            sh_ptrs = [getattr(p.inner, a).data_ptr() for p in (sg, su, sd) for a in ("trellis", "suh", "svh")]
+            ptrs = [_coopmk_append_ptr(t, p, device) for t, p in zip(ptrs, sh_ptrs)]
+            # Per-call sel / rw: the routed columns are copied in, the last column (expert E, weight 1.0) is written once
+            self.coopmk_sel_sh = torch.full((MAX_BSZN, self.num_experts_per_tok + 1), self.num_experts,
+                                            dtype = torch.long, device = device)
+            self.coopmk_rw_sh = torch.ones((MAX_BSZN, self.num_experts_per_tok + 1), dtype = torch.half, device = device)
+        gp, gs, gv, up_, us, uv, dp, ds, dv = ptrs
         self.coopmk = m.CoopMK(
             Hi,
-            self.mixedk_ptrs_gate_trellis, self.mixedk_ptrs_gate_suh, self.mixedk_ptrs_gate_svh,
-            self.mixedk_ptrs_up_trellis, self.mixedk_ptrs_up_suh, self.mixedk_ptrs_up_svh,
-            self.mixedk_ptrs_down_trellis, self.mixedk_ptrs_down_suh, self.mixedk_ptrs_down_svh,
+            gp, gs, gv, up_, us, uv, dp, ds, dv,
             None, None, None,
-            k_tab(self.gates), k_tab(self.ups), k_tab(self.downs),
+            k_tab(gates), k_tab(ups), k_tab(downs),
             bool(self.mixedk_mcg), bool(self.mixedk_mul1),
             {"silu": 0, "gelu": 1, "silu_softcap": 4}[self.activation_fn],
             float(self.act_limit),
@@ -1042,8 +1129,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             COOPMK_PLAN,
         )
         self.coopmk_out = out
+        self.coopmk_has_shared = fold is not None
         print(f" -- Mixed-K coop decode kernels in {self.key}: plan {self.coopmk.plan}, "
-              f"variants A {self.coopmk.stage_variants(0)} B {self.coopmk.stage_variants(1)}")
+              f"variants A {self.coopmk.stage_variants(0)} B {self.coopmk.stage_variants(1)}"
+              + (" (shared expert folded as expert E)" if fold is not None else ""))
 
 
     def _moe_row_setup(self):
@@ -1055,12 +1144,23 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.moe_row_out = None
         if not MOE_ROW or not hasattr(ext, "MoeRow"):
             return
-        if not (self.gated and self.activation_fn == "silu_softcap" and self.is_quantized):
+        if not (self.gated and self.is_quantized):
+            return
+        if self.activation_fn == "silu":
+            # Plain SiLU rides the kernel only behind EXL3_MOE_ROW_SILU, with no caps (cap 0 selects plain mode in
+            # exl3_moe_row.cu). EXL3_DS3_ROUTER_FP32 keeps the Python router, which the kernel does not replicate
+            if not MOE_ROW_SILU or DS3_ROUTER_FP32 or self.act_limit != 0 or self.act_limit2 != 0:
+                return
+        elif self.activation_fn != "silu_softcap":
             return
         if self.routing_fn is not routing_ds3 or self.routing_gate is None or self.routing_cfg is None:
             return
+        # Shared experts are computed beside the kernel (_forward_rows), so the plain-SiLU path accepts them, without a
+        # shared-expert sigmoid gate or post norm. The softcap path keeps its previous exclusion
+        shared_ok = self.activation_fn == "silu" and self.shared_gate is None and self.shared_experts_post_norm is None
         if (self.router_pre_norm or self.routed_pre_norm or self.routed_post_norm or self.latent_in is not None
-                or self.latent_out is not None or self.shared_experts or self.cpu_split_first is not None
+                or self.latent_out is not None or (self.shared_experts is not None and not shared_ok)
+                or self.cpu_split_first is not None
                 or self.cpu_offload or self.routing_device is not None or self.tp_reduce
                 or getattr(self, "alt_residual_channel", False)):
             return
@@ -1113,11 +1213,21 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         return self.moe_row_out.view(x.shape[:-1] + (self.expert_size,))
 
 
-    def _coopmk_forward(self, y, selected_experts, routing_weights, eshape):
+    def _coopmk_forward(self, y, selected_experts, routing_weights, eshape, fold = False):
         """Routed sum of bsz <= MAX_BSZN tokens through the cooperative runtime-K kernels: two
-        launches (three at bsz > 1), launch-only, no host synchronization"""
+        launches (three at bsz > 1), launch-only, no host synchronization. fold (P4): the shared expert rides
+        along as slot (E, 1.0). The routed columns are copied into the static sel / rw buffers and the last
+        column is already set, so no allocation and no host read happens here"""
         bsz = y.shape[0]
-        self.coopmk.run(y, selected_experts.contiguous(), routing_weights.contiguous(), None, -1, -1, -1)
+        if fold:
+            k = self.num_experts_per_tok
+            sel = self.coopmk_sel_sh[:bsz]
+            rw = self.coopmk_rw_sh[:bsz]
+            sel[:, :k].copy_(selected_experts)
+            rw[:, :k].copy_(routing_weights)
+            self.coopmk.run(y, sel, rw, None, -1, -1, -1)
+        else:
+            self.coopmk.run(y, selected_experts.contiguous(), routing_weights.contiguous(), None, -1, -1, -1)
         return self.coopmk_out[:bsz].view(eshape)
 
 
@@ -1391,6 +1501,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.bc = None
         self.coopmk = None
         self.coopmk_out = None
+        self.coopmk_has_shared = False
+        self.coopmk_sel_sh = None
+        self.coopmk_rw_sh = None
         self.moe_row = None
         self.moe_row_out = None
         self.moe_row_tried = False
@@ -1448,7 +1561,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             self._moe_row_setup()
         if (self.moe_row is not None and x.numel() == self.hidden_size and x.dtype == torch.half
                 and x.is_contiguous() and not any(k in params for k in _MOE_ROW_BLOCKERS)):
-            return self._moe_row_forward(x)
+            out = self._moe_row_forward(x)
+            if self.shared_experts is not None:
+                # Plain-SiLU layers with a shared expert: the kernel returns the routed sum only
+                out = out + self.shared_experts.forward(x, params).reshape(out.shape)
+            return out
 
         if self.alt_residual_channel:
             y = params["residual"].view(-1, self.hidden_size)
@@ -1456,6 +1573,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             y = x.view(-1, self.hidden_size)
         bsz = y.shape[0]
         bc_sh_exp = False
+        shared_folded = False
         if params.get("autosplit_measure"):
             self._measure_rows = bsz
         # Shape of the routed sum: the experts' width is the latent width in a latent MoE
@@ -1583,7 +1701,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             selected_experts.dtype == torch.long and routing_weights.dtype == torch.half and
             selected_experts.shape[-1] == self.num_experts_per_tok
         ):
-            final_hidden_states = self._coopmk_forward(y, selected_experts, routing_weights, eshape)
+            shared_folded = self._coopmk_fold_now(params, bsz)
+            final_hidden_states = self._coopmk_forward(y, selected_experts, routing_weights, eshape, shared_folded)
 
         # Torch/C++/fused path
         elif (
@@ -2279,7 +2398,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             final_hidden_states = self.routed_post_norm.forward(final_hidden_states, params)
 
         # Shared experts
-        if self.shared_experts and not bc_sh_exp:
+        if self.shared_experts and not bc_sh_exp and not shared_folded:
             y = shared_hidden_states
             if y is None:
                 y = self.shared_experts.forward(x, params)

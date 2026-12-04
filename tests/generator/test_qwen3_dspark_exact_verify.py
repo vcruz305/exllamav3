@@ -1,9 +1,13 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from exllamav3.generator.generator import Generator
 from exllamav3.architecture.qwen3_dspark import Qwen3DSparkModel
+
+# Fake jobs and the unbound model: no device, no kernels
+pytestmark = pytest.mark.nogpu
 
 
 class FakeJob:

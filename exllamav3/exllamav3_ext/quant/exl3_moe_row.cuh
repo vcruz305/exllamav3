@@ -1,8 +1,7 @@
 #pragma once
 
-// Device-only one-row MoE for silu_softcap EXL3 experts (Inkling-2): router + top-k + softcapped SwiGLU experts +
-// weighted routed sum, for ONE row (bsz = 1), with per-expert bitrates read on the device (mixed-K and uniform-K
-// layers share the same code). Launch-only: no host synchronization, no allocation, no host-side expert ids, so the
+// Device-only one-row MoE for EXL3 experts: softcapped SwiGLU (silu_softcap, Inkling-2) or plain SwiGLU (silu, MiniCPM5;
+// cap_g = cap_u = 0 selects it). Router, top-k and the experts in one call, with per-expert bitrates read on the device. Launch-only: no host synchronization, no allocation, no host-side expert ids, so the
 // whole call is CUDA-graph capturable. All buffers are allocated once in the constructor.
 //
 // Math (per row y, H = hidden, I = intermediate, slot s = 0..top_k-1, expert e = sel[s]):
@@ -10,6 +9,7 @@
 //   sel, w   = routing_ds3_group(logits, bias_f32, n_group=1, topk_group=1, scale = route_scale)   (existing kernel)
 //   gate/up  (per linear, same as exl3_mlin): xh = H128(fp16(y * suh)) ; raw = xh @ W ; g = H128(raw) * svh
 //   a[s]     = tanh(g/cg)*cg * sigmoid(g) * tanh(u/cu)*cu           (fp16 intermediate, as the coop path)
+//              or, with cap_g = cap_u = 0 (plain mode), a[s] = silu(g) * u
 //   down     : xa = H128(fp16(a * suh_d)) ; raw_d = xa @ W_d ; y_s = w_s * H128(raw_d) * svh_d
 //   out[c]   = sum_s y_s[c]  (fixed slot order: deterministic)
 //
@@ -25,6 +25,7 @@
 //
 // C++ entry points (exl3_moe_row.cu), Python class ext.MoeRow (exl3_moe_row_py.cpp):
 //   ExlMoeRow(H, I, E, top_k, ptrs, kt, cb, cap_g, cap_u, gate_t, bias_f32|None, route_scale)
+//     cap_g, cap_u: both > 0 for the softcapped activation, both == 0 for plain silu(g) * u (MiniCPM5). One zero is refused
 //   forward(y /*half (H)*/, out /*fp32 (H)*/)                          routing + experts, one call
 //   run_experts(y, sel /*int64 (top_k)*/, w /*half (top_k)*/, out)     experts only, device-resident selection
 
@@ -61,6 +62,7 @@ public:
 
     int H, I, E, top_k, kmax, cb;
     float cap_g, cap_u, route_scale;
+    int plain;                                  // 1 = plain silu(g) * u (cap_g == cap_u == 0)
     at::Tensor ptrs, kt, gate_t, bias;
     at::Tensor logits, sel, w;                  // routing outputs (device), used by forward()
     at::Tensor raw_a, act, raw_b;               // scratch: stage A raw sums, activations, stage B raw / weighted

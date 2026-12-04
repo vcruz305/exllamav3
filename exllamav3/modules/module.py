@@ -65,6 +65,8 @@ class Module(ABC):
         return all(module.can_defer_load() for module in self.modules)
 
     def load(self, device: torch.Device, **kwargs):
+        if isinstance(device, (str, int)):
+            device = torch.device(device)
         self.device = device
         for module in self.modules:
             # Placed ahead of the parent, on the split's attention device (Model.load attn_device)

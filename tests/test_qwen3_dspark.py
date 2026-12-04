@@ -12,6 +12,9 @@ from exllamav3.architecture.architectures import ARCHITECTURES
 from exllamav3.architecture.dflash import DFlashConfig, DFlashModel
 from exllamav3.architecture.qwen3_dspark import Qwen3DSparkConfig, Qwen3DSparkModel
 
+# Config and head-shape checks only: no weights are loaded and no kernels run
+pytestmark = pytest.mark.nogpu
+
 # Same structure as openbmb/MiniCPM-V-4.7-35B-A3B-DSpark at toy widths (every dim stays a multiple of 128 where the
 # quantizer needs it; none of these tests loads weights)
 VOCAB, HIDDEN, RANK, HEAD, NQ, NKV, INTER, LAYERS = 640, 256, 32, 128, 2, 1, 256, 2
@@ -133,6 +136,40 @@ def test_config_taps_depth_and_caps():
         assert model.draft_verifier_params["export_state_layers"] == set(TAPS)
     finally:
         d.cleanup()
+
+
+@pytest.mark.parametrize("block", [1, 7, 15])
+def test_block_size_sets_drafts_and_verify_window(block, monkeypatch):
+    # MiniCPM5 DSpark drafts 7 tokens, the official Qwen3 DSpark 15. The verify window is the anchor plus the drafts,
+    # capped at the 8-row MoE batch width
+    monkeypatch.delenv("EXL3_DSPARK_MAX_VERIFY_ROWS", raising = False)
+    c = copy.deepcopy(CONFIG)
+    c["block_size"] = block
+    d = make_dir(c)
+    try:
+        cfg = Config.from_directory(d.name)
+        model = Model.from_config(cfg)
+        assert cfg.block_size == block
+        assert model.caps["default_draft_size"] == block
+        assert model.caps["max_verify_rows"] == min(block + 1, 8)
+    finally:
+        d.cleanup()
+
+
+def test_verify_window_env_override(monkeypatch):
+    monkeypatch.setenv("EXL3_DSPARK_MAX_VERIFY_ROWS", "4")
+    d = make_dir(CONFIG)
+    try:
+        model = Model.from_config(Config.from_directory(d.name))
+        assert model.caps["max_verify_rows"] == 4
+    finally:
+        d.cleanup()
+
+
+def test_zero_block_is_refused():
+    c = copy.deepcopy(CONFIG)
+    c["block_size"] = 0
+    refused(c, "block_size >= 1")
 
 
 def test_compile_hook_carries_norm_markov_and_confidence_tensors():

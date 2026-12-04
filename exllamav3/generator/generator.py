@@ -1621,7 +1621,7 @@ class Generator:
 
         # DFlash fill-in models return [anchor, draft...], so discard their anchor.
         # Qwen3 dSparK's sample_from_anchor layout predicts from every row, including
-        # row zero; keep all 15 predictions and do not shift its confidence columns.
+        # row zero; keep all block_size predictions and do not shift its confidence columns.
         sample_from_anchor = self.draft_model.caps.get("dflash_sample_from_anchor", False)
         new_ids = _dflash_layout(new_ids, sample_from_anchor)
 

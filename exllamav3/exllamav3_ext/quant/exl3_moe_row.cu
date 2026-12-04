@@ -41,6 +41,7 @@ struct RowParams
     int* ctr_b;                 // (top_k, H/128)
     int* ctr_c;                 // (H/128)
     float cap_g, cap_u;
+    int plain;                  // 1: activation silu(g) * u (no caps); 0: softcapped activation with cap_g, cap_u
     int H, I, E, top_k, kmax;
 };
 
@@ -57,6 +58,13 @@ __device__ __forceinline__ float4 round_h4(float4 v)
 __device__ __forceinline__ float act_softcap_f(float g, float u, float cg, float cu)
 {
     return tanhf(g / cg) * cg * (1.0f / (1.0f + __expf(-g))) * (tanhf(u / cu) * cu);
+}
+
+// Plain SiLU-gated activation silu(g) * u (cap-free layers; selected by RowParams::plain). Not act_softcap_f with
+// cg = cu = inf: tanh(g / inf) * inf evaluates to 0 * inf = NaN for every finite g
+__device__ __forceinline__ float act_silu_f(float g, float u)
+{
+    return g * (1.0f / (1.0f + __expf(-g))) * u;
 }
 
 // One block: out32[0..31] = raw sums of columns [32 cb_blk, 32 cb_blk + 32) of x(1 x k) @ W(k x n), W decoded from the
@@ -257,7 +265,8 @@ __global__ void __launch_bounds__(THREADS) row_stage_a(const RowParams p)
     {
         const float g = sh_out[threadIdx.x];
         const float u = sh_out[128 + threadIdx.x];
-        p.act[(size_t) slot * p.I + chunk * 128 + threadIdx.x] = __float2half(act_softcap_f(g, u, p.cap_g, p.cap_u));
+        p.act[(size_t) slot * p.I + chunk * 128 + threadIdx.x] =
+            __float2half(p.plain ? act_silu_f(g, u) : act_softcap_f(g, u, p.cap_g, p.cap_u));
     }
     if (threadIdx.x == 0) p.ctr_a[slot * nch + chunk] = 0;
 }
@@ -373,7 +382,10 @@ ExlMoeRow::ExlMoeRow
     TORCH_CHECK(H <= 4096 && I <= 4096, "exl3_moe_row: H, I <= 4096");
     TORCH_CHECK(top_k >= 1 && top_k <= MAX_SLOTS && top_k <= E, "exl3_moe_row: top_k out of range");
     TORCH_CHECK(cb >= 0 && cb <= 2, "exl3_moe_row: bad codebook");
-    TORCH_CHECK(cap_g > 0.f && cap_u > 0.f, "exl3_moe_row: caps must be positive");
+    // Both caps positive: softcapped SwiGLU. Both zero: plain silu(g) * u. One zero is refused
+    TORCH_CHECK((cap_g > 0.f && cap_u > 0.f) || (cap_g == 0.f && cap_u == 0.f),
+                "exl3_moe_row: caps must be both positive (softcap) or both zero (plain SiLU)");
+    plain = (cap_g == 0.f) ? 1 : 0;
     TORCH_CHECK(ptrs_.scalar_type() == at::kLong && ptrs_.numel() == 9 * E && ptrs_.is_contiguous(),
                 "exl3_moe_row: ptrs must be int64 (9, E)");
     TORCH_CHECK(kt_.scalar_type() == at::kInt && kt_.numel() == 3 * E && kt_.is_contiguous(),
@@ -433,6 +445,7 @@ void ExlMoeRow::run_experts(const at::Tensor& y, const at::Tensor& sel_, const a
     p.ctr_c = ctr_c.data_ptr<int32_t>();
     p.cap_g = cap_g;
     p.cap_u = cap_u;
+    p.plain = plain;
     p.H = H; p.I = I; p.E = E; p.top_k = top_k; p.kmax = kmax;
 
     switch (cb)

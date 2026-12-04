@@ -5,6 +5,9 @@ import torch
 
 from exllamav3.architecture.qwen3_dspark import Qwen3DSparkModel
 
+# The source check runs anywhere; the GPU test below keeps its own skipif (CUDA plus the checkpoint env vars)
+pytestmark = pytest.mark.nogpu
+
 
 def test_one_pass_verification_is_the_default_and_serial_is_opt_in(monkeypatch):
     # The default dSparK path verifies a whole draft window in one target forward; the per-token

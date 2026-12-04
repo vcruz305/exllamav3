@@ -6,7 +6,12 @@ from typing_extensions import override
 
 from ..cache.recurrent_util import advance_recurrent_states
 from ..modules import Embedding, Linear
+from ..util.memory import graph_capture
 from .dflash import DFlashConfig, DFlashModel
+
+# Widest verify window the one-pass target forward is exact for (MAX_BSZN in block_sparse_mlp.py and
+# exllamav3_ext/libtorch/blocksparse_mlp.h, the routing row-invariant path in block_sparse_mlp_routing.py)
+DSPARK_VERIFY_ROW_CEIL = 8
 
 """
 DSpark draft (Qwen3DSparkModel; openbmb/MiniCPM-V-4.7-35B-A3B-DSpark).
@@ -57,12 +62,85 @@ How the open design questions were settled (from config.json and the vLLM source
   defaults to True: "anchor + N-1 noise, NOT 1 + N; every query position is a prediction", the anchor row predicts
   the first draft). config.json does not set sample_from_anchor, so the default applies.
 
-Runtime (this fork): the anchor row is draft 1 (15 drafts per round), the Markov bias is applied left to right
+Runtime (this fork): the anchor row is draft 1 (block_size drafts per round: 15 for the official checkpoint, 7 for the
+MiniCPM5 DSpark), the Markov bias is applied left to right
 in dspark_sequential_sample, and the confidence head truncates the window (EXL3_DSPARK_CONF, default 0.5).
 
 Still TODO(calibrated): a calibrated quantization arm needs Hessians from real target taps; until then draft packs
 are uncalibrated-only (caps["uncalibrated_quantize"], H = identity).
 """
+
+
+# P5: CUDA graphs of the draft round. The head chain (lm_head, top-K Markov walk, confidence) and the backbone forward
+# each replay as one graph per shape key. Both stay eager unless EXL3_DSPARK_GRAPH=1.
+MAX_GRAPH_SITES = 32
+
+
+def _env_flag(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default) == "1"
+
+
+def _cpp_graphs_disabled() -> bool:
+    """True when the C++ graph sites (graph.cu graphs_disabled) run eagerly. Their captures cannot nest inside a torch
+    capture, and the draft attention's BC path is one of them, so the backbone capture requires them off: EXL3_GRAPHS=0
+    on CUDA, and on ROCm unless EXL3_GRAPHS=1 (mirrors the C++ default)."""
+    e = os.environ.get("EXL3_GRAPHS") or ""
+    if getattr(torch.version, "hip", None):
+        return e[:1] != "1"
+    return e[:1] == "0"
+
+
+def _device_graph_ok(device) -> bool:
+    return torch.device(device).type == "cuda"
+
+
+def _capturing() -> bool:
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+def _graphable_embedding(emb) -> bool:
+    """The target's input embedding must be a device-resident table: a host lookup (quantized rows, prefer_cpu)
+    cannot be recorded into a graph."""
+    table = getattr(emb, "embedding", None)
+    return (not emb.caps.get("prefer_cpu", False) and isinstance(table, torch.nn.Embedding)
+            and _device_graph_ok(table.weight.device))
+
+
+def _capture_graph(fn, inputs):
+    """Record fn(*inputs) into a CUDA graph whose allocations go to fixed segments (util/memory.graph_capture).
+    Capturing only records; one replay runs it. Returns (graph, outputs)."""
+    g = torch.cuda.CUDAGraph()
+    with graph_capture(g):
+        out = fn(*inputs)
+    g.replay()
+    return g, out
+
+
+class _StaticGraph:
+    """fn over static device buffers. Each call copies its inputs in. The first WARMUP calls run eagerly (cuBLAS
+    handles and allocator state settle before capture), then the graph is captured and replayed. Outputs are static
+    tensors: the next call overwrites them, so consume them first."""
+
+    WARMUP = 2
+
+    def __init__(self, fn, inputs, device):
+        self.fn = fn
+        self.inputs = tuple(torch.empty(t.shape, dtype = t.dtype, device = device) for t in inputs)
+        self.calls = 0
+        self.graph = None
+        self.outputs = None
+
+    def __call__(self, *inputs):
+        for dst, src in zip(self.inputs, inputs):
+            dst.copy_(src, non_blocking = src.device.type == "cpu" and src.is_pinned())
+        if self.graph is None:
+            if self.calls < self.WARMUP:
+                self.calls += 1
+                return self.fn(*self.inputs)
+            self.graph, self.outputs = _capture_graph(self.fn, self.inputs)
+            return self.outputs
+        self.graph.replay()
+        return self.outputs
 
 
 class Qwen3DSparkConfig(DFlashConfig):
@@ -131,9 +209,10 @@ class Qwen3DSparkConfig(DFlashConfig):
         self.default_draft_size = self.block_size if self.sample_from_anchor else self.block_size - 1
         if self.confidence_head_with_markov and not self.enable_confidence_head:
             raise ValueError("confidence_head_with_markov requires enable_confidence_head")
-        if self.sample_from_anchor and self.block_size != 15:
-            # The runtime adapter supports the official fixed-block checkpoint only
-            raise ValueError("Qwen3 dSparK anchor-as-first adapter requires block_size=15")
+        if self.sample_from_anchor and self.block_size < 1:
+            # Any block length works: rows = block_size (anchor + block_size - 1 mask positions), drafts = block_size.
+            # Official Qwen3 DSpark uses 15; MiniCPM5 DSpark uses 7
+            raise ValueError(f"Qwen3 dSparK anchor-as-first adapter requires block_size >= 1, got {self.block_size}")
 
         # The heads ride along as raw tensors: a directory without them would convert to an unusable draft
         self.check_head_tensors()
@@ -168,6 +247,13 @@ class Qwen3DSparkModel(DFlashModel):
 
     config_class = Qwen3DSparkConfig
 
+    # Set in __init__; class defaults keep instances built without it on the eager path
+    solo_stream = False
+    graph_enabled = False
+    block_graph_enabled = False
+    _graph_sites = None
+    _noise_cache = None
+
     def __init__(self, config: Qwen3DSparkConfig, **kwargs):
         super().__init__(config, **kwargs)
         # The DFlash backbone ends at its final norm. Markov/confidence heads are
@@ -198,14 +284,24 @@ class Qwen3DSparkModel(DFlashModel):
         # too); 0 walks the whole vocabulary. Proposals only steer acceptance, never the verified output
         self.markov_top_k = int(os.environ.get("EXL3_DSPARK_TOPK", "64"))
         self._w2t = None
+        # P7: solo_stream drafters stand down while several jobs are active (Generator.dense_draft, job.py prefix
+        # reuse). P5: the head chain and the backbone replay as CUDA graphs (_head_graph, _block_graph)
+        self.solo_stream = _env_flag("EXL3_DSPARK_SOLO_STREAM")
+        self.graph_enabled = _env_flag("EXL3_DSPARK_GRAPH")
+        self.block_graph_enabled = self.graph_enabled and _cpp_graphs_disabled()
         self.caps.update({
             # H = identity quantization; a calibrated arm is a TODO (see the module docstring)
             "uncalibrated_quantize": True,
             "dflash_sample_from_anchor": config.sample_from_anchor,
             "default_draft_size": config.default_draft_size,
             # One-pass verification is exact on row-invariant targets for verify windows of up to
-            # max_verify_rows rows (anchor + drafts): the decode and verify paths share kernel arithmetic
-            "max_verify_rows": int(os.environ.get("EXL3_DSPARK_MAX_VERIFY_ROWS", "8")),
+            # max_verify_rows rows (anchor + drafts): the decode and verify paths share kernel arithmetic.
+            # The default is block_size + 1 rows, capped at DSPARK_VERIFY_ROW_CEIL (the MoE / routing batch
+            # width, MAX_BSZN): block_size 7 -> 8 rows, block_size 15 -> 8 rows (unchanged from before)
+            "max_verify_rows": int(os.environ.get(
+                "EXL3_DSPARK_MAX_VERIFY_ROWS",
+                str(min(config.block_size + 1, DSPARK_VERIFY_ROW_CEIL)),
+            )),
         })
         self.caps["exact_serial_verify"] = os.environ.get("EXL3_DSPARK_SERIAL_VERIFY", "0") == "1"
 
@@ -229,27 +325,45 @@ class Qwen3DSparkModel(DFlashModel):
     @override
     @torch.inference_mode
     def forward(self, input_ids: torch.Tensor, params: dict | None = None) -> torch.Tensor:
-        """Run only the DFlash backbone; Markov/confidence heads are sampled separately."""
+        """Run only the DFlash backbone; Markov/confidence heads are sampled separately.
+
+        With EXL3_DSPARK_GRAPH=1 on CUDA and EXL3_GRAPHS=0, the backbone replays as one graph per (batch, block-table
+        width) bucket. The returned states are then a static buffer, valid until the next call."""
         if params is None:
             params = {}
+        graphed = self._block_graph(input_ids, params)
+        if graphed is not None:
+            return graphed
+        return self._block_forward(input_ids, params)
+
+    def _block_forward(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
         x = self.prepare_inputs(input_ids, params)
+        input_layer = getattr(self, "input_layer", None)
         for module in self.modules[:self.fwd_end_idx]:
+            if module is input_layer:
+                x = self._draft_inputs(x, params)
+                continue
             x = module.prepare_for_device(x, params)
             x = module.forward(x, params)
         advance_recurrent_states(input_ids, params, self)
         return x
 
     def sample_from_state(self, state: torch.Tensor, params: dict) -> torch.Tensor:
+        if not self.config.sample_from_anchor:
+            raise NotImplementedError("Qwen3 dSparK fill-in mode is not implemented")
         target = self.attached_model()
         lm_head = target.modules[target.logit_layer_idx]
         # Only the rows the generator can verify this round need the head and the Markov walk (the window is capped
         # by num_draft_tokens and max_verify_rows); the anchor-as-first layout keeps row r = draft r
         rows_used = params.get("dspark_rows")
-        if rows_used is not None and self.config.sample_from_anchor and 0 < rows_used < state.shape[1]:
+        if rows_used is not None and 0 < rows_used < state.shape[1]:
             state = state[:, :rows_used].contiguous()
-        logits = lm_head.forward(lm_head.prepare_for_device(state, params), params).float()
-        if self.config.sample_from_anchor:
-            anchor_ids = params["dspark_anchor_ids"]
+        anchor_ids = params["dspark_anchor_ids"]
+        graphed = self._head_graph(lm_head, state, anchor_ids, params)
+        if graphed is not None:
+            sampled, confidence = graphed
+        else:
+            logits = lm_head.forward(lm_head.prepare_for_device(state, params), params).float()
 
             def markov_embed(token_ids):
                 return self.markov_w1.forward(token_ids, params, out_dtype=state.dtype).to(
@@ -272,14 +386,131 @@ class Qwen3DSparkModel(DFlashModel):
                     confidence_fn=self._confidence_function(params),
                     position_hidden=state,
                 )
-            if confidence is not None:
-                params["draft_conf"] = confidence
-                threshold = float(params.get("dspark_conf_threshold", self.draft_conf_threshold))
+        if confidence is not None:
+            # The round's one host read: the confidence cut, taken after the head's replay and never inside it.
+            # When threshold <= 0.0 every finite sigmoid output passes, so skip the GPU->CPU sync.
+            params["draft_conf"] = confidence
+            threshold = float(params.get("dspark_conf_threshold", self.draft_conf_threshold))
+            if threshold <= 0.0:
+                params["draft_confidence_len"] = int(confidence.shape[-1])
+            else:
                 keep = confidence >= threshold
                 lengths = torch.cumprod(keep.to(torch.int32), dim=-1).sum(dim=-1)
                 params["draft_confidence_len"] = int(lengths.max().item())
-            return sampled
-        raise NotImplementedError("Qwen3 dSparK fill-in mode is not implemented")
+        return sampled
+
+    def _head_graph(self, lm_head, state, anchor_ids, params):
+        """lm_head, the top-K Markov walk and the confidence head replayed as one graph, or None for the eager path.
+        Keyed by shape: a captured head keeps the params dict of its capture call (those keys are constant per round)."""
+        if not self.graph_enabled or self.markov_top_k <= 0 or not _device_graph_ok(state.device):
+            return None
+
+        def head(s, a):
+            with torch.inference_mode():
+                logits = lm_head.forward(lm_head.prepare_for_device(s, params), params).float()
+                return self._sample_top_k(logits, a, s, params)
+
+        key = ("head", tuple(state.shape), str(state.dtype), str(state.device),
+               self.confidence is not None, self.config.confidence_head_with_markov)
+        site = self._graph_site(key, head, (state, anchor_ids), state.device)
+        return None if site is None else site(state, anchor_ids)
+
+    def _block_graph(self, input_ids, params):
+        """The backbone as one graph per (ids, block-table, cache_seqlens) shape, or None for the eager path. The static
+        inputs take the generator's staged block table and lengths. The anchor the head reads is set on params."""
+        if not self.block_graph_enabled or params.get("recurrent_states") is not None:
+            return None
+        cache = params.get("cache")
+        block_table = params.get("block_table")
+        cache_seqlens = params.get("cache_seqlens")
+        input_layer = getattr(self, "input_layer", None)
+        if cache is None or block_table is None or cache_seqlens is None or input_layer is None:
+            return None
+        device = input_layer.device
+        target = input_layer.attached_model() if input_layer.attached_model is not None else None
+        if device is None or not _device_graph_ok(device) or target is None \
+                or not _graphable_embedding(target.modules[0]):
+            return None
+        attn_mode = params.get("attn_mode", "flash_attn")
+
+        def block(ids, table, seqlens):
+            with torch.inference_mode():
+                p = {"attn_mode": attn_mode, "block_table": table, "cache": cache, "cache_seqlens": seqlens}
+                return self._block_forward(ids, p)
+
+        key = ("block", tuple(input_ids.shape), tuple(block_table.shape), str(block_table.dtype),
+               tuple(cache_seqlens.shape), str(cache_seqlens.dtype), str(device), id(cache), attn_mode)
+        site = self._graph_site(key, block, (input_ids, block_table, cache_seqlens), device)
+        if site is None:
+            return None
+        states = site(input_ids, block_table, cache_seqlens)
+        # The head reads the anchor from the static ids buffer; prepare_inputs ran on the capture's own params dict
+        params["dspark_anchor_ids"] = site.inputs[0][:, -1]
+        return states
+
+    def _graph_site(self, key, fn, inputs, device):
+        """The graph for key, created on first use; None when the eager path must run (capture in progress, the site
+        table is full, or the target the sites were recorded against has been unloaded)."""
+        if self._target_unloaded():
+            self._graph_sites = None    # recorded graphs point at weights that are gone
+            return None
+        sites = self._graph_sites
+        if sites is None:
+            sites = self._graph_sites = {}
+        site = sites.get(key)
+        if site is None:
+            if len(sites) >= MAX_GRAPH_SITES or _capturing():
+                return None
+            site = sites[key] = _StaticGraph(fn, inputs, device)
+        return site
+
+    def _target_unloaded(self) -> bool:
+        """The head and block graphs hold the target's weight addresses (lm_head, embedding). True once that target is
+        gone: its weak reference is dead, or Module.unload has cleared the device of either module. A model that was
+        never attached returns False (the CPU tests build bare instances)."""
+        ref = getattr(self, "attached_model", None)
+        if ref is None:
+            return False
+        target = ref()
+        if target is None:
+            return True
+        try:
+            mods = (target.modules[0], target.modules[target.logit_layer_idx])
+        except (AttributeError, IndexError, TypeError):
+            return False
+        return any(getattr(m, "device", True) is None for m in mods)
+
+    def _draft_inputs(self, ids: torch.Tensor, params: dict) -> torch.Tensor:
+        """DFlashInputLayer.forward (anchor and mask rows, target embedding, mask embedding). The mask rows come from a
+        per-(batch, device) cache instead of a fresh allocation every round; the ops and values are the layer's."""
+        layer = self.input_layer
+        target = layer.attached_model()
+        assert not target.loaded_tp, "Qwen3DSparkModel does not support tensor-parallel targets"
+        x = torch.cat((ids, self._mask_rows(ids.shape[0], ids.device, layer)), dim = -1)
+        x = target.modules[0].forward(x, params)
+        if layer.input_embedding_scale != 1.0:
+            x = x * layer.input_embedding_scale
+        if layer.mask_embedding is not None:
+            x[:, -(layer.native_draft_len - 1):, :] = layer.mask_embedding.to(x.dtype)
+        return x
+
+    def _mask_rows(self, bsz: int, device, layer) -> torch.Tensor:
+        cache = self._noise_cache
+        if cache is None:
+            cache = self._noise_cache = {}
+        key = (bsz, layer.native_draft_len, layer.mask_token_id, str(device))
+        rows = cache.get(key)
+        if rows is None:
+            rows = cache[key] = torch.full(
+                (bsz, layer.native_draft_len - 1), layer.mask_token_id, dtype = torch.long, device = device)
+        return rows
+
+    @override
+    def unload(self):
+        # Captured graphs and their static buffers hold device memory of the modules being unloaded
+        self._graph_sites = None
+        self._noise_cache = None
+        super().unload()
 
     def _sample_top_k(self, logits: torch.Tensor, anchor_ids: torch.Tensor, state: torch.Tensor, params: dict):
         """Left-to-right Markov walk restricted to each row's top-K base candidates: per row, a K x rank gather of
@@ -345,6 +576,8 @@ class Qwen3DSparkModel(DFlashModel):
                for layer_id in self.config.target_layer_ids):
             raise ValueError("DSpark target_layer_ids contains a layer outside the target model")
         super().attach_to(target)
+        # Sites recorded against an earlier target hold that target's weight addresses
+        self._graph_sites = None
 
     @classmethod
     @override

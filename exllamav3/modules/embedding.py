@@ -113,7 +113,9 @@ class Embedding(Module):
         return []
 
     @override
-    def load(self, device: torch.device, **kwargs):
+    def load(self, device: torch.device | str | int, **kwargs):
+        if isinstance(device, (str, int)):
+            device = torch.device(device)
         self.device = device
         self._gpu_mirror = None
         self._gpu_mirror_dev = None

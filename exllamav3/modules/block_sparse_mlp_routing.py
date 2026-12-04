@@ -95,6 +95,12 @@ def _gate_t(cfg):
 
 import os as _os
 _ROUTING_ROWINV = _os.environ.get("EXL3_ROUTING_ROWINV", "1") != "0"
+# EXL3_DS3_ROUTER_FP32=1 (default off until GPU-verified): DS3 router logits are x.float() @ gate.float()
+# for every row count, with a fp32 gate copy per layer. Selection and weights still run in routing_ds3_group.
+# Note: the default bsz-1 path already accumulates in fp32 over half-valued inputs (routing_gemv_f32), so the
+# difference is the accumulation order and the half gate copy. The half rounding of the router input itself
+# (the post-attention RMSNorm emits half) is not touched by this switch.
+DS3_ROUTER_FP32 = _os.environ.get("EXL3_DS3_ROUTER_FP32", "0") == "1"
 
 
 def routing_std(bsz, cfg, y, params):
@@ -210,6 +216,8 @@ def routing_ds3(bsz, cfg, y, params):
     (routing_ds3_group). The torch composition stays for the all-experts calibration pass."""
     if params.get("activate_all_experts"):
         return _routing_ds3_torch(bsz, cfg, y, params)
+    if DS3_ROUTER_FP32:
+        return _routing_ds3_fp32(bsz, cfg, y, params)
     E, K = cfg.num_experts, cfg.num_experts_per_tok
     if cfg.e_score_bias_f32 is None and cfg.e_score_correction_bias is not None:
         cfg.e_score_bias_f32 = cfg.e_score_correction_bias.float().contiguous()
@@ -224,6 +232,31 @@ def routing_ds3(bsz, cfg, y, params):
         if cfg.gate_tensor_f32 is None:
             cfg.gate_tensor_f32 = cfg.gate_tensor.float().contiguous()
         logits = torch.matmul(y.view(-1, y.shape[-1]).float(), cfg.gate_tensor_f32)
+        _, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
+    ext.routing_ds3_group(
+        logits, cfg.e_score_bias_f32, selected_experts, routing_weights,
+        cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, cfg.n_group, cfg.topk_group,
+    )
+    return selected_experts, routing_weights
+
+
+def _routing_ds3_fp32(bsz, cfg, y, params):
+    """DS3 routing with the router projection in fp32 for every row count (EXL3_DS3_ROUTER_FP32=1): the logits are
+    y.float() @ gate.float() (cuBLAS fp32 GEMM, or the single-row buffer for bsz 1), then the same selection and
+    weight kernel as routing_ds3. The fp32 gate copy is built once per layer, lazily (weights may be deferred)."""
+    E = cfg.num_experts
+    if cfg.gate_tensor_f32 is None:
+        cfg.gate_tensor_f32 = cfg.gate_tensor.float().contiguous()
+    if cfg.e_score_bias_f32 is None and cfg.e_score_correction_bias is not None:
+        cfg.e_score_bias_f32 = cfg.e_score_correction_bias.float().contiguous()
+    x = y.reshape(bsz, -1).float()
+    if bsz == 1:
+        if cfg.router_logits_f32_bsz1 is None:
+            cfg.router_logits_f32_bsz1 = torch.empty((1, E), dtype = torch.float, device = y.device)
+        logits = torch.mm(x, cfg.gate_tensor_f32, out = cfg.router_logits_f32_bsz1)
+        selected_experts, routing_weights = cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
+    else:
+        logits = torch.mm(x, cfg.gate_tensor_f32)
         _, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
     ext.routing_ds3_group(
         logits, cfg.e_score_bias_f32, selected_experts, routing_weights,

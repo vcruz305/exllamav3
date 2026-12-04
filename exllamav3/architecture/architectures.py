@@ -44,6 +44,7 @@ from .lfm3_vl import Lfm3VlTextModel
 from .llama import LlamaModel
 from .mimo import MiMoModel
 from .mimo_v2 import MiMoV2Model
+from .minicpm5_moe import MiniCPM5MoEModel
 from .minicpmv4_7 import MiniCPMV4_7TextModel
 from .minimax_m2 import MiniMaxM2Model
 from .ministral3 import Ministral3Model
@@ -127,6 +128,7 @@ ARCHITECTURES = {
         LlamaModel,
         MiMoModel,
         MiMoV2Model,
+        MiniCPM5MoEModel,
         MiniCPMV4_7TextModel,
         MiniMaxM2Model,
         Ministral3Model,
