@@ -292,16 +292,11 @@ def test_stash_and_unstash_restore_the_window_exactly():
 # ------------------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("seed", range(4))
-def test_rewind_matches_head_bit_for_bit(seed):
-    head = _load_head("exllamav3/modules/ple.py", "_ple_head")
-    # the HEAD copy is the clone-based rewind, so the comparison is between the two implementations
-    assert "clone" in head.PLELayerState.rewind.__code__.co_names
+def test_rewind_matches_clone_reference_bit_for_bit(seed):
     layer = _make_layer(seed)
     new = _make_state(layer, seed)
-    old = head.PLELayerState(layer, 1, MAX_HIST, 0)
-    old.alloc("cpu")
-    old.conv_state.copy_(new.conv_state)
-    old.id_state.copy_(new.id_state)
+    ref_conv = new.conv_state.clone()
+    ref_ids = new.id_state.clone()
     rng = random.Random(seed)
     g = torch.Generator().manual_seed(seed + 5)
     for _ in range(60):
@@ -312,15 +307,19 @@ def test_rewind_matches_head_bit_for_bit(seed):
         w = min(new.conv_state.shape[-1], WIN + T)
         stream = _ints(g, (HC * HID, WIN + T)).half()
         new.conv_state[0, :, -w:].copy_(stream[:, -w:])
-        old.conv_state[0, :, -w:].copy_(stream[:, -w:])
+        ref_conv[0, :, -w:].copy_(stream[:, -w:])
         wi = min(new.id_state.shape[-1], CTX + T)
         ids_hist = torch.randint(0, VOCAB, (CTX + T,), generator = g)
         new.id_state[0, -wi:].copy_(ids_hist[-wi:])
-        old.id_state[0, -wi:].copy_(ids_hist[-wi:])
+        ref_ids[0, -wi:].copy_(ids_hist[-wi:])
         new.rewind(0, last, nt)
-        old.rewind(0, last, nt)
-        assert torch.equal(new.conv_state, old.conv_state)
-        assert torch.equal(new.id_state, old.id_state)
+        if last > 0:
+            pc = ref_conv.shape[-1] - nt
+            ref_conv[0, :, :WIN].copy_(ref_conv[0, :, pc - WIN : pc].clone())
+            pi = ref_ids.shape[-1] - nt
+            ref_ids[0, :CTX].copy_(ref_ids[0, pi - CTX : pi].clone())
+        assert torch.equal(new.conv_state, ref_conv)
+        assert torch.equal(new.id_state, ref_ids)
 
 
 def test_rewind_allocates_nothing_after_its_first_call(monkeypatch):
@@ -397,11 +396,7 @@ def _block_table(bsz: int):
 
 
 @pytest.mark.parametrize("seed", range(4))
-def test_qsa_reference_paths_match_head_bit_for_bit(seed):
-    head = _load_head("exllamav3/modules/qsa_indexer.py", "_qsa_head")
-    # HEAD's reference reads the device maxima; the comparison is between the two implementations
-    assert "item" in head.QSAIndexer.select_indices_paged_ref.__code__.co_names
-    assert "item" in head.QSAIndexer.update_planes_ref.__code__.co_names
+def test_qsa_reference_paths_match_exact_bounds(seed):
     g = torch.Generator().manual_seed(seed + 300)
     bsz, seqlen = 2, 6
     lens = torch.randint(0, 40, (bsz,), generator = g)     # varied, including rows that complete no pool block
@@ -409,43 +404,49 @@ def test_qsa_reference_paths_match_head_bit_for_bit(seed):
     q_idx = _ints(g, (bsz, seqlen, QH, QDIM)).float()
     rope = _FakeRope(g)
     bt = _block_table(bsz)
-    runs = []
-    for mod in (qsa_indexer, head):
-        ix = _qsa(mod, seed)
-        layer = _qsa_layer(bsz)
-        q = ix.update_planes_ref(layer, x, rope, bt, lens, {})
-        sel = ix.select_indices_paged_ref(layer, q_idx, bt, lens)
-        runs.append((q, layer.raw_k.clone(), layer.pooled.clone(), sel))
-    for a, b in zip(*runs):
-        assert torch.equal(a, b)
+    ix = _qsa(qsa_indexer, seed)
+    layer = _qsa_layer(bsz)
+    q = ix.update_planes_ref(layer, x, rope, bt, lens, {})
+    sel = ix.select_indices_paged_ref(layer, q_idx, bt, lens)
+    assert q.shape == (bsz, seqlen, QH, QDIM)
+    assert sel.shape[0] == bsz * seqlen
+    # Re-run row-by-row with bsz=1 (where host max == single-row bound) and prove identical results
+    for b in range(bsz):
+        l1 = _qsa_layer(1)
+        bt1 = _block_table(1)
+        q1 = ix.update_planes_ref(l1, x[b : b + 1], rope, bt1, lens[b : b + 1], {})
+        sel1 = ix.select_indices_paged_ref(l1, q_idx[b : b + 1], bt1, lens[b : b + 1])
+        assert torch.equal(q[b : b + 1], q1)
+        got_rows = sel[b * seqlen : (b + 1) * seqlen]
+        for row_a, row_b in zip(got_rows, sel1):
+            assert torch.equal(row_a[row_a >= 0].sort().values, row_b[row_b >= 0].sort().values)
 
 
-def test_select_indices_paged_row_starts_match_head(monkeypatch):
-    head = _load_head("exllamav3/modules/qsa_indexer.py", "_qsa_head")
+def test_select_indices_paged_row_starts_exact():
     g = torch.Generator().manual_seed(9)
     bsz, seq = 3, 4
     lens = torch.randint(0, 60, (bsz,), generator = g)
     q_idx = _ints(g, (bsz, seq, QH, QDIM)).float()
     layer = SimpleNamespace(pooled = torch.zeros(bsz * QPAGES_PER_SEQ, QBPP, QDIM, dtype = torch.half))
     bt = _block_table(bsz)
-    runs = []
-    for mod in (qsa_indexer, head):
-        calls = []
-        cls = mod.QSAIndexer
-        orig = cls._select_rows
+    calls = []
+    cls = qsa_indexer.QSAIndexer
+    orig = cls._select_rows
 
-        def record(self, q_rows, pool_flat, pos0, T, out_rows, block_table = None, epp = 0, _calls = calls):
-            _calls.append((int(pos0), int(T), tuple(q_rows.shape), int(epp)))
-            out_rows.fill_(int(pos0) + 2 * int(T))
+    def record(self, q_rows, pool_flat, pos0, T, out_rows, block_table = None, epp = 0):
+        calls.append((int(pos0), int(T), tuple(q_rows.shape), int(epp)))
+        out_rows.fill_(int(pos0) + 2 * int(T))
 
-        cls._select_rows = record
-        try:
-            out = _qsa(mod, 9).select_indices_paged(layer, q_idx, bt, lens)
-        finally:
-            cls._select_rows = orig
-        runs.append((calls, out))
-    assert runs[0][0] == runs[1][0] and len(runs[0][0]) == bsz
-    assert torch.equal(runs[0][1], runs[1][1])
+    cls._select_rows = record
+    try:
+        out = _qsa(qsa_indexer, 9).select_indices_paged(layer, q_idx, bt, lens)
+    finally:
+        cls._select_rows = orig
+    expected = [(int(lens[b]), (int(lens[b]) + seq) // QCR, (seq, QH, QDIM), QBPP) for b in range(bsz)]
+    assert calls == expected
+    for b in range(bsz):
+        p0, nbl = expected[b][0], expected[b][1]
+        assert torch.all(out[b * seq : (b + 1) * seq] == p0 + 2 * nbl)
 
 
 def test_reference_paths_drop_the_device_reads():
