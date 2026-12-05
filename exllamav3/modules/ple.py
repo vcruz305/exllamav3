@@ -71,6 +71,9 @@ class PLELayerState:
         self.max_history = max_history
         self.max_batch_size = max_batch_size
         self.cache_id = cache_id
+        # rewind() copy-out rows, created on first use (see _rewind_staging)
+        self._rewind_conv = None
+        self._rewind_ids = None
 
     def get_checkpoint_size(self):
         return self.conv_state.shape[1] * self.win * 2 + self.ctx * 8
@@ -90,6 +93,8 @@ class PLELayerState:
         self.conv_state = torch.empty_like(self.conv_state, device = "meta")
         self.id_state = torch.empty_like(self.id_state, device = "meta")
         self.device = None
+        self._rewind_conv = None
+        self._rewind_ids = None
 
     def clear(self, idx: int):
         if self.device is not None:
@@ -102,12 +107,32 @@ class PLELayerState:
     def rewind(self, slot: int, last_history: int, num_tokens: int):
         assert num_tokens <= last_history
         if last_history > 0:
+            # Each window is copied out before it is written back. The two ranges overlap whenever
+            # max_history - num_tokens < win, which is every keep count for Qwen4 (win 9, max_history 8), so a
+            # direct copy is not defined. The copy-out rows are kept on the state: a rewind allocates nothing
+            stage_conv, stage_ids = self._rewind_staging()
             p = self.conv_state.shape[-1] - num_tokens
-            temp = self.conv_state[slot, :, p - self.win : p].clone()
-            self.conv_state[slot, :, :self.win].copy_(temp)
+            stage_conv.copy_(self.conv_state[slot, :, p - self.win : p])
+            self.conv_state[slot, :, :self.win].copy_(stage_conv)
             p = self.id_state.shape[-1] - num_tokens
-            temp = self.id_state[slot, p - self.ctx : p].clone()
-            self.id_state[slot, :self.ctx].copy_(temp)
+            stage_ids.copy_(self.id_state[slot, p - self.ctx : p])
+            self.id_state[slot, :self.ctx].copy_(stage_ids)
+
+    def _rewind_staging(self):
+        """
+        The copy-out rows of rewind(): one (hc_hidden, win) row on the state's device and one (ctx,) id row on
+        the host. They are created on first use and kept for the life of the state; the rewinds of one state are
+        issued in order on the generator's stream, so one row of each is enough.
+        """
+        cs, ids = self.conv_state, self.id_state
+        shape = (cs.shape[1], self.win)
+        if self._rewind_conv is None or tuple(self._rewind_conv.shape) != shape \
+                or self._rewind_conv.device != cs.device:
+            self._rewind_conv = torch.empty(shape, dtype = cs.dtype, device = cs.device)
+        if self._rewind_ids is None or self._rewind_ids.shape[0] != self.ctx \
+                or self._rewind_ids.device != ids.device:
+            self._rewind_ids = torch.empty((self.ctx,), dtype = ids.dtype, device = ids.device)
+        return self._rewind_conv, self._rewind_ids
 
     def stash(self, slot, position: int = 0):
         return (host_copy(self.conv_state[slot, :, :self.win]), host_copy(self.id_state[slot, :self.ctx]))
@@ -129,6 +154,17 @@ class PLELayerState:
 
 # Prefill row slab for the fused stream pass (see forward_streams); 0 runs the chunk whole
 _ple_sub_range = int(os.environ.get("EXL3_PLE_SUB_CHUNK", "1024"))
+
+# Whole-token graph capture (T = 1..8): what this layer must provide before a captured step can replay it.
+# (1) The n-gram rows are staged before replay: ple_embedding.forward (host hash, pinned gather, H2D) stays outside
+#     the graph and writes one static (bsz, seq, ple_dim) buffer that the captured stream kernel reads.
+# (2) Slots are device index tensors: _state_history's host list (recurrent_slots .tolist()) and the per-slot Python
+#     loops over conv_state (torch.stack, the history writes) must become index_select / index_copy_ on a static
+#     index tensor per (bsz, seq); the id window is CPU, so its reads and writes stay host-side around the replay.
+# (3) delta and conv_stream come from static buffers keyed by (bsz, seq) and owned by one stream. The per-call
+#     torch.empty of forward_streams has a fresh address per capture.
+# (4) rewind(): the conv window's two staging copies (_rewind_staging) are device ops and capture as they are; the
+#     id-window copy is host-side and runs before the replay.
 
 
 class PLELayer(Module):

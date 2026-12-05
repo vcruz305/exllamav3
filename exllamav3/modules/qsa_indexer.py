@@ -251,6 +251,11 @@ class QSAIndexer(Module):
     # kernels the BC sparse-decode graph runs (row-tiled scorer for many queries). Every scalar
     # comes from the host-side cache lengths: no per-layer H2D copy, no sync, and none of the
     # arange/where/cat elementwise chains of the torch references kept below for the tests
+    #
+    # Graph capture (whole-token, T = 1..8): _select_rows sizes its launches from the host row starts (T_slab, the
+    # tile count, the k of the top-k), and select_indices_paged reads each row's start on the host. A captured
+    # selection needs a fixed geometry instead: tiles for the maximum visible pool count, with the device cache
+    # lengths deciding each tile's validity, and every row start read from a device tensor.
 
     # Selection scores stay fp32 through the top-k, as the reference computes them: the scores
     # around the block_topk-th are closer together than fp16 resolves, and rounding them turns
@@ -586,10 +591,12 @@ class QSAIndexer(Module):
         flat = bt.gather(1, pos_ids // page_sz) * page_sz + pos_ids % page_sz
         raw_flat[flat.flatten()] = raw_k.reshape(-1, dk).half()
 
-        # pool blocks completed by this chunk: rows have different (b0, b1) ranges; pad to the max
+        # pool blocks completed by this chunk: rows have different (b0, b1) ranges; pad to the max. The bound is
+        # the max of (b1 - b0) computed from the host lengths, the same integers the device holds: no device read
         b0 = pos0 // cr
         b1 = (pos0 + seqlen) // cr
-        nb_max = int((b1 - b0).max().item())
+        lens = cache_seqlens_cpu.long()
+        nb_max = int((((lens + seqlen) // cr) - (lens // cr)).max())
         if nb_max > 0:
             blocks = b0.unsqueeze(1) + torch.arange(nb_max, device = dev)          # (bsz, nbm)
             valid = blocks < b1.unsqueeze(1)
@@ -625,8 +632,9 @@ class QSAIndexer(Module):
         pool_flat = layer.pooled.view(-1, self.head_dim)
         bt = block_table.int()
         out = torch.empty((bsz * seq, self.k_pad()), dtype = torch.int32, device = q_idx.device)
+        starts = cache_seqlens_cpu.tolist()        # one host read for every row (was one tensor index per row)
         for b in range(bsz):
-            pos0 = int(cache_seqlens_cpu[b])
+            pos0 = int(starts[b])
             self._select_rows(
                 q_idx[b].contiguous(), pool_flat, pos0, (pos0 + seq) // cr,
                 out[b * seq : (b + 1) * seq], block_table = bt[b], epp = epp,
@@ -650,9 +658,10 @@ class QSAIndexer(Module):
         bpp = layer.pooled.shape[1]
         pooled_flat = layer.pooled.view(-1, dk)
         bt = block_table.long()
-        pos0 = cache_seqlens_cpu.long().to(dev)
+        lens = cache_seqlens_cpu.long()
+        pos0 = lens.to(dev)
         nbf = (pos0 + seq) // cr                                                 # (bsz,)
-        nbm = int(nbf.max().item())
+        nbm = int(((lens + seq) // cr).max())                                    # host copy of nbf.max()
         k_pad = -(-(self.block_topk * cr + cr - 1) // 32) * 32
         out = torch.full((bsz, seq, k_pad), -1, dtype = torch.int32, device = dev)
 

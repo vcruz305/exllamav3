@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+import atexit
 import os
 import torch
 import torch.nn.functional as F
@@ -97,16 +98,73 @@ MOE_ROW = os.environ.get("EXL3_MOE_ROW", "1") != "0"
 # Call arguments that take the general path (captures, all-expert or sensitivity passes, TP warmup, autosplit)
 _MOE_ROW_BLOCKERS = ("capture_qmaps", "capture_sens", "activate_all_experts", "autosplit_measure", "tp_warmup")
 
+# Opt-in (EXL3_MOE_EXACT_COUNTS=1): device scatter-add expert counts (integers, so bit-exact) for decode and verify-sized
+# calls of the unified mixed-K path, in place of torch.bincount and its host readback of the max. Prefill sizes keep
+# bincount (its shared-memory histogram beats atomics there). Off by default: tests/test_mixedk_nosync_pack_gpu.py
+# probes the readback by counting torch.bincount calls
+EXACT_COUNTS = os.environ.get("EXL3_MOE_EXACT_COUNTS", "0") == "1"
+EXACT_COUNTS_MAX_ASSIGN = 256
+
+# Unique-expert statistics (diagnostics, off by default): with EXL3_MOE_UNIQUE_STATS=1 every routed call with more
+# than one row records how many distinct experts its picks used, summarized at exit. Each record syncs the device,
+# so it is never taken during graph capture
+_UNIQUE_STATS = os.environ.get("EXL3_MOE_UNIQUE_STATS", "0") == "1"
+_unique_hist: dict = {}
+
+
+def exact_counts_wanted(num_tokens: int, top_k: int, nosync: bool = False) -> bool:
+    """Whether the unified path counts assignments with expert_counts_exact: always for the sync-free tier
+    (nosync), otherwise for decode / verify-sized calls while EXACT_COUNTS is on"""
+    return nosync or (EXACT_COUNTS and num_tokens * top_k <= EXACT_COUNTS_MAX_ASSIGN)
+
+
+def expert_counts_exact(flat_expert_local: torch.Tensor, n_bins: int) -> torch.Tensor:
+    """Assignments per expert as an int64 device tensor of n_bins entries, by scatter-add. Equal to
+    torch.bincount(flat_expert_local, minlength = n_bins) for values in [0, n_bins), without bincount's host
+    readback. Integer adds are exact and order-free, so the counts are deterministic"""
+    counts = torch.zeros((n_bins,), dtype = torch.long, device = flat_expert_local.device)
+    return counts.scatter_add_(0, flat_expert_local, torch.ones_like(flat_expert_local))
+
+
+def unique_expert_count(selected_experts: torch.Tensor) -> int:
+    """Distinct experts among one routed call's picks (a host value: this syncs the device)"""
+    return int(torch.unique(selected_experts).numel())
+
+
+def record_unique_experts(bsz: int, selected_experts: torch.Tensor, num_experts: int):
+    """Append one routed call's unique-expert count under (rows, experts)"""
+    _unique_hist.setdefault((int(bsz), int(num_experts)), []).append(unique_expert_count(selected_experts))
+
+
+def unique_expert_summary(hist: dict | None = None) -> dict:
+    """{(rows, experts): {calls, mean, min, max}} over the recorded unique-expert counts"""
+    hist = _unique_hist if hist is None else hist
+    out = {}
+    for key in sorted(hist):
+        v = hist[key]
+        out[key] = {"calls": len(v), "mean": sum(v) / len(v), "min": min(v), "max": max(v)}
+    return out
+
+
+def _print_unique_stats():
+    for (rows, experts), s in unique_expert_summary().items():
+        print(f" -- MoE unique experts, rows {rows}, E {experts}: {s['calls']} calls, mean {s['mean']:.2f}, "
+              f"min {s['min']}, max {s['max']}")
+
+
+if _UNIQUE_STATS:
+    atexit.register(_print_unique_stats)
+
 
 def _coop_mixedk_enabled(device, activation_fn = None) -> bool:
     """EXL3_MOE_COOP_MIXEDK if set; else on for silu_softcap layers (unless EXL3_MOE_SOFTCAP_COOP=0),
-    otherwise on for sm_121 devices"""
+    otherwise on for sm_80+ CUDA devices (covers Ampere, Ada/4090, Hopper, Blackwell/5090/GB10)"""
     if _COOP_MIXEDK_ENV is not None:
         return _COOP_MIXEDK_ENV == "1"
     if activation_fn == "silu_softcap":
         return SOFTCAP_COOP
     try:
-        return torch.device(device).type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1)
+        return torch.device(device).type == "cuda" and torch.cuda.get_device_capability(device) >= (8, 0)
     except Exception:
         return False
 _coopmk_warned = False
@@ -1596,6 +1654,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             if check:
                 _routing_check_compare(self.key, local_sel, local_w, selected_experts, routing_weights)
 
+        # Diagnostics (EXL3_MOE_UNIQUE_STATS=1): distinct experts among this call's picks. Off by default
+        if _UNIQUE_STATS and bsz > 1 and not torch.cuda.is_current_stream_capturing():
+            record_unique_experts(bsz, selected_experts, self.num_experts)
+
         # CPU expert offload (block_sparse_mlp_cpu.py): split layers hand the tail experts'
         # share to the worker now so it computes concurrently with the GPU expert paths below
         # (folded back in by cpu_split_combine); whole-layer offload replaces the routed sum
@@ -1700,9 +1762,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     self.num_local_experts == self.num_experts and
                     num_tokens * top_k <= self.fused_rows
                 )
-                if _nosync or _nosync_fused:
-                    expert_count = torch.zeros((E + 1,), dtype = torch.long, device = y.device)
-                    expert_count.scatter_add_(0, flat_expert_local, torch.ones_like(flat_expert_local))
+                if exact_counts_wanted(num_tokens, top_k, nosync = _nosync or _nosync_fused):
+                    expert_count = expert_counts_exact(flat_expert_local, E + 1)
                 else:
                     expert_count = torch.bincount(flat_expert_local, minlength = E + 1)
                 if self.fused_mode_buffers is not None and num_tokens * top_k <= self.fused_rows:
