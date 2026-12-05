@@ -151,6 +151,9 @@ class TransformerBlock(Module):
 
         export_state = params.get("export_state_layers")
         export_state = export_state and self.layer_idx in export_state and params.get("layer_instance", 0) == 0
+        # Attention-input taps (DFlash2 on hyper-connection targets): exported in the attention branch below
+        export_attn_in = params.get("export_attn_input_layers")
+        export_attn_in = export_attn_in and self.layer_idx in export_attn_in and params.get("layer_instance", 0) == 0
 
         y_resid = None  # pending attn output whose residual add is folded into the MLP input norm
 
@@ -179,6 +182,13 @@ class TransformerBlock(Module):
                 y = self.attn_norm.forward(x, params, out_dtype = torch.half)
             else:
                 y = x.half()
+            if export_attn_in:
+                # Copied before the attention runs: a hyper-connection mixer's output can sit in a workspace that the
+                # next site overwrites
+                s = params.get("export_states")
+                if not s:
+                    s = params["export_states"] = []
+                s.append(y.clamp(-65504.0, 65504.0).half())
             if self.attn.device != self.device:
                 # Attention pinned to the split's attention device (Model.load attn_device): its fp16
                 # input and output are what crosses, the residual streams stay here

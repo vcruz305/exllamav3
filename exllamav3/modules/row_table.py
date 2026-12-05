@@ -1,4 +1,5 @@
 from __future__ import annotations
+import bisect
 import os
 from concurrent.futures import ThreadPoolExecutor
 import torch
@@ -27,6 +28,24 @@ PREFETCH_ENABLED = os.environ.get("EXL3_NGRAM_PREFETCH", "1") != "0"   # debug/A
 PREFETCH_MIN_TOKENS = 256   # positions (bsz * seq) below which prefetch() declines (decode-sized)
 MAX_PIN_SETS = 2            # staging sets: one with the last forward's uploads in flight, one being staged
 INLINE_MAX_ROWS = 16        # rows of a table that gets read-ahead hints, below which a gather reads in line
+SMALL_GATHER_ROWS = 16      # RAM gathers of at most this many rows (decode, short verify) cut their shards by bisect
+
+
+def _shard_cuts(uids: torch.Tensor, rows_per_shard: int, n_shards: int, small_ram: bool) -> list[int]:
+    """End index of each shard's segment of the sorted ids (the last entry is uids.numel()).
+
+    small_ram: a RAM table gathered with a handful of ids. The ids come to Python once and bisect_left finds each
+    boundary. bisect_left is what torch.searchsorted does by default, so the cut points are the same, and the
+    arange / multiply / searchsorted / tolist chain (several torch dispatches per lookup) is skipped.
+    """
+    n = uids.numel()
+    if n_shards <= 1:
+        return [n]
+    if small_ram:
+        ids = uids.tolist()
+        return [bisect.bisect_left(ids, s * rows_per_shard) for s in range(1, n_shards)] + [n]
+    bounds = torch.arange(1, n_shards, dtype = torch.int64) * rows_per_shard
+    return torch.searchsorted(uids, bounds).tolist() + [n]
 
 
 class _PinSet:
@@ -283,12 +302,9 @@ class RowTable:
         """Gather rows into the pinned staging buffer, routing shard segments (contiguous in
         the list, which must be sorted for a table of several shards) to their tensor/handle."""
         stores = self.stores
-        if len(stores) > 1:
-            # One searchsorted for every shard boundary
-            bounds = torch.arange(1, len(stores), dtype = torch.int64) * self.rows_per_shard
-            cuts = torch.searchsorted(uids, bounds).tolist() + [uids.numel()]
-        else:
-            cuts = [uids.numel()]
+        # small RAM gathers cut by bisect; the disk path and large RAM gathers keep searchsorted (see _shard_cuts)
+        small_ram = not self.on_disk and uids.numel() <= SMALL_GATHER_ROWS
+        cuts = _shard_cuts(uids, self.rows_per_shard, len(stores), small_ram)
         i0 = 0
         for s, store in enumerate(stores):
             i1 = cuts[s]

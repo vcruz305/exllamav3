@@ -23,8 +23,12 @@ from ..util.device_copy import to_device
 # Conventions:
 #   - Block input = [anchor, mask x (block_size-1)]; each remaining row predicts
 #     its own position and the selector walks candidates starting from the anchor.
-#   - Taps: reference reads HF hidden_states[target_layer_ids[i] + 1] = output
-#     of target layer id  =>  tap_shift 0 (exl3 export index = layer output).
+#   - Taps: target_layer_ids names the tapped layers; the tap site (TAP_SITES, read in attach_to)
+#     comes from the checkpoint's dflash_config->tap_site, else from the target. "layer_output": the
+#     output of layer id, exported at the end of the layer, the reference's hidden_states[id + 1]
+#     (tap_shift 0). "attn_input": the attention input of layer id + 1, the collapsed attn_hc mix of
+#     a hyper-connection target (RadixArk Qwen4-35B-A3B-Dflash2; qwengine captures ws.mix after
+#     gr_read(attn_gr) at layer id + 1).
 #   - Block attention direction: the checkpoint's "is_causal" decides whether block rows
 #     see later rows (reference default: causal only on sliding-window layers); windowed
 #     layers express it through (left, right) window bounds, see DFlashConfig.block_window.
@@ -34,6 +38,11 @@ from ..util.device_copy import to_device
 #   - Proposals are the greedy selector path (T-independent), verified by the
 #     stock accept-while-match rule — trivially lossless at every temperature
 #     (per-position output marginal equals the target distribution).
+
+
+# Where a target's DFlash2 taps come from: the output of the tapped layer ("layer_output") or the attention input
+# of the layer after it ("attn_input"). A checkpoint may name its site; otherwise the target declares it (attach_to)
+TAP_SITES = ("layer_output", "attn_input")
 
 
 class DFlash2Config(DFlashConfig):
@@ -75,6 +84,11 @@ class DFlash2Config(DFlashConfig):
             str, ["dflash_config->selector_softcap_mode", "selector_softcap_mode"], "before_correction")
         assert self.selector_softcap_mode in ("before_correction", "after_correction"), \
             "DFlash2 selector_softcap_mode must be before_correction or after_correction"
+        # A checkpoint may name its tap site (TAP_SITES); when it doesn't, the target declares it (attach_to)
+        self.declared_tap_site = self.read_cfg(
+            str, ["dflash_config->tap_site", "tap_site"], None)
+        assert self.declared_tap_site is None or self.declared_tap_site in TAP_SITES, \
+            f"DFlash2 tap_site must be one of {TAP_SITES}"
         assert 0 < self.conv_kernel_size <= self.block_size, \
             "DFlash2 conv_kernel_size must be positive and no larger than block_size"
         assert self.conv_group_size > 0 and self.hidden_size % self.conv_group_size == 0, \
@@ -240,9 +254,8 @@ class DFlash2Model(Model):
 
         self.attached_model = None
 
-        self.draft_verifier_params.update({
-            "export_state_layers": set(config.target_layer_ids),
-        })
+        # Layer-output taps until attach_to resolves the tap site
+        self._set_tap_exports("layer_output")
 
 
     def attach_to(self, target):
@@ -275,11 +288,30 @@ class DFlash2Model(Model):
         # A looped target (Inkling 2) numbers its taps by block visit, the last one being the normed final state
         visits = getattr(target, "n_visits", None)
         last_tap = visits if visits else target.config.num_hidden_layers - 1
-        if any(not 0 <= layer_id <= last_tap
+        # The checkpoint's declared tap site wins, then the target's (Qwen4MoeModel.dflash2_tap_site), then
+        # "layer_output". An attention-input tap of layer id reads the input of layer id + 1, so it needs that layer
+        tap_site = (getattr(self.config, "declared_tap_site", None)
+                    or getattr(target, "dflash2_tap_site", "layer_output"))
+        if tap_site not in TAP_SITES:
+            raise ValueError(f"DFlash2 target tap site {tap_site!r} is not one of {TAP_SITES}")
+        shift = 1 if tap_site == "attn_input" else 0
+        if any(not 0 <= layer_id + shift <= last_tap
                for layer_id in self.config.target_layer_ids):
             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
         self.attached_model = weakref.ref(target)
         self.input_layer.attached_model = weakref.ref(target)
+        self._set_tap_exports(tap_site)
+
+
+    def _set_tap_exports(self, tap_site: str):
+        """The export request the generator merges into the target's params: the output of each tapped layer, or
+        the attention input of layer id + 1"""
+        ids = self.config.target_layer_ids
+        if tap_site == "attn_input":
+            self.draft_verifier_params = {"export_attn_input_layers": {i + 1 for i in ids}}
+        else:
+            self.draft_verifier_params = {"export_state_layers": set(ids)}
+        self.tap_site = tap_site
 
 
     def update_kv_from_target(

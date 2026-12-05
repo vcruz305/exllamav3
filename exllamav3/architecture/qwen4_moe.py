@@ -23,3 +23,7 @@ class Qwen4MoeConfig(Qwen4ExpConfig):
 
 class Qwen4MoeModel(Qwen4ExpModel):
     config_class = Qwen4MoeConfig
+
+    # DFlash2 taps: RadixArk/Qwen4-35B-A3B-Dflash2 reads the attention input of layer id + 1 (the attn_hc mix), not
+    # the output of layer id. qwen4_exp does not inherit this and keeps its layer outputs
+    dflash2_tap_site = "attn_input"
