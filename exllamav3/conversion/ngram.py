@@ -1,14 +1,15 @@
 """
 Trellis quantization of hashed n-gram embedding tables (Qwen3.8-Flash-Next ple_embedding and kin).
 
-Each 160-D embedding row is quantized as a single tail-biting trellis ring (mul1 codebook, the
-length-160 instances of quantize_tiles), after subtracting a per-hash-head bias vector and applying
-a per-row scale. Storage per row is 16 + 160*K bits, packed as (1 + 10*K) little-endian uint16
+Each row_dim-D embedding row (160 for the Flash-Next family, 128 for qwen4_moe) is quantized as a single
+tail-biting trellis ring (mul1 codebook, the
+length-row_dim instances of quantize_tiles), after subtracting a per-hash-head bias vector and applying
+a per-row scale. Storage per row is 16 + row_dim*K bits, packed as (1 + row_dim*K/16) little-endian uint16
 words: word 0 holds the fp16 row scale, the rest hold the ring bitstream where stream bits
 [i*K, (i+1)*K) are the low K bits of position i's 16-bit trellis state.
 
 Reconstruction: row[i] = decode_mul1(state_i) * scale + head_bias[head], where state_i is read as
-the 16 ring bits ending at stream bit (i+1)*K - 1 (mod 160*K).
+the 16 ring bits ending at stream bit (i+1)*K - 1 (mod row_dim*K).
 
 The file produced by quantize_ngram_table() / util/convert_ngram.py is a regular safetensors file
 holding the packed table plus the bias vectors and the source model's hashing buffers, with the
@@ -28,8 +29,8 @@ import torch
 
 from ..modules.quant.exl3_lib.quantize import quantize_tiles
 from ..modules.quant.exl3_lib.ngram_codec import (  # noqa: F401  (re-exported)
-    ROW_DIM, GROUP_DIM, MUL1, words_per_row, mul1_codebook, pack_rows, unpack_rows, dequant_rows,
-    hadamard_rotate,
+    ROW_DIM, GROUP_DIM, MUL1, words_per_row, ring_dim, check_row_dim, mul1_codebook, pack_rows, unpack_rows,
+    dequant_rows, hadamard_rotate,
 )
 
 NGRAM_FORMAT_VERSION = 1
@@ -59,8 +60,8 @@ def quantize_rows(
     cs_search: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    rows: (N, 160) source rows, or (N, 256) rotated groups (any float dtype) on a CUDA device
-    bias: (N, 160) per-row bias to subtract (gathered per head), fp16 values, or None
+    rows: (N, row_dim) source rows (row_dim 128 or 160), or (N, 256) rotated groups (any float dtype) on a CUDA device
+    bias: (N, row_dim) per-row bias to subtract (gathered per head), fp16 values, or None
     cs: fixed codebook-scale multiplier, or None for the per-row heuristic (default)
     cs_search: number of encodes per row; > 1 sweeps cs in steps of CS_SEARCH_STEP centered on the
         heuristic/fixed value and keeps the lowest-error encode per row (decode-invisible)
@@ -262,7 +263,9 @@ class NgramSource:
         with safe_open(self.shard_files[0], framework = "pt") as f:
             shape = f.get_slice(self.shard_keys[0]).get_shape()
         self.rows_per_shard = shape[0]
-        assert shape[1] == ROW_DIM
+        # the source row width is the table's own: 128 for qwen4_moe, 160 for the Flash-Next family
+        self.row_dim = int(shape[1])
+        check_row_dim(self.row_dim)
         self.num_rows = self.rows_per_shard * num_shards
 
         def load_aux(suffix):
@@ -352,14 +355,14 @@ def read_table_tensor(path: str, name: str, dtype: torch.dtype) -> torch.Tensor 
 
 
 def compute_head_bias(source: NgramSource, device, rows_per_head: int = 131072, verbose: bool = False) -> torch.Tensor:
-    """Per-head channel mean over sampled stripes, returned as (num_heads, 160) float16."""
-    bias = torch.zeros(source.num_heads, ROW_DIM, dtype = torch.float64)
+    """Per-head channel mean over sampled stripes, returned as (num_heads, row_dim) float16."""
+    bias = torch.zeros(source.num_heads, source.row_dim, dtype = torch.float64)
     stripe = 8192
     for h in range(source.num_heads):
         off = source.head_offsets[h].item()
         size = source.head_vocab_sizes[h].item()
         num_stripes = max(1, rows_per_head // stripe)
-        acc = torch.zeros(ROW_DIM, dtype = torch.float64, device = device)
+        acc = torch.zeros(source.row_dim, dtype = torch.float64, device = device)
         n = 0
         for j in range(num_stripes):
             lo = off + (size - stripe) * j // max(1, num_stripes - 1)
@@ -403,7 +406,7 @@ def quantize_ngram_table(
     if cs_search > 1:
         cs_desc += f" x{cs_search} search"
     if verbose:
-        print(f" -- source table: {source.num_rows} rows x {ROW_DIM} in {len(source.shard_files)} shards, "
+        print(f" -- source table: {source.num_rows} rows x {source.row_dim} in {len(source.shard_files)} shards, "
               f"quantizing {total_rows} rows at K = {K} (cs = {cs_desc}) on devices {devices}")
 
     # On resume, reuse the interrupted run's bias vectors (already in the partial file) so all rows
@@ -424,7 +427,7 @@ def quantize_ngram_table(
     while r0 < total_rows:
         r1 = min(r0 + shard_rows, total_rows)
         stream_tensors.append(
-            (f"{source.prefix}.shard_{len(stream_tensors)}.trellis", (r1 - r0, words_per_row(K))))
+            (f"{source.prefix}.shard_{len(stream_tensors)}.trellis", (r1 - r0, words_per_row(K, source.row_dim))))
         r0 = r1
 
     writer = StreamingSafetensorsWriter(
@@ -443,7 +446,7 @@ def quantize_ngram_table(
             "K": str(K),
             "codebook": "mul1",
             "codebook_scale": cs_desc,  # informational only; the chosen cs is folded into row scales
-            "row_dim": str(ROW_DIM),
+            "row_dim": str(source.row_dim),
             "rows": str(total_rows),
             "shard_rows": str(shard_rows),
             "source": os.path.abspath(model_dir),
@@ -536,7 +539,7 @@ def quantize_ngram_table(
     }
     if verbose:
         print(f" -- done: {processed} rows in {elapsed:.0f} s "
-              f"({processed * ROW_DIM / max(elapsed, 1e-9) / 1e6:.1f}M weights/s), "
+              f"({processed * source.row_dim / max(elapsed, 1e-9) / 1e6:.1f}M weights/s), "
               f"rfn {rfn:.5f}{' (resumed portion)' if start_row else ''}, "
               f"{stats['bytes'] / 1024**3:.2f} GB -> {out_path}")
         for d in devices:
@@ -598,7 +601,9 @@ class NgramTableReader:
         else:
             info0 = header[resolve("ngram_embedding.trellis")]
             self.num_rows, self.row_words = info0["shape"]
-        assert self.row_words == words_per_row(self.K)
+        # ring width: from the header when the converter wrote it, else from the stored words
+        self.row_dim = int(self.metadata["row_dim"]) if "row_dim" in self.metadata else ring_dim(self.row_words, self.K)
+        assert self.row_words == words_per_row(self.K, self.row_dim), "row words do not match K and row_dim"
         self.row_bytes = self.row_words * 2
         self.trellis_offset = self.data_base + info0["data_offsets"][0]
         self.fd = os.open(path, os.O_RDONLY)
@@ -625,7 +630,7 @@ class NgramTableReader:
         return self._codebooks[device]
 
     def dequant(self, indices: torch.Tensor, device, out_dtype = torch.half) -> torch.Tensor:
-        """Gather + decode rows: returns (N, 160) on device."""
+        """Gather + decode rows: returns (N, row_dim) on device."""
         packed = self.read_rows_packed(indices).to(device)
         idx = indices.to(device, torch.int64)
         heads = (torch.searchsorted(self.head_offsets.to(device), idx, right = True) - 1) \

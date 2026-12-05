@@ -96,6 +96,22 @@ class GatedRMSNorm(Module):
         x = hidden_states.to(out_dtype or self.out_dtype)
         return x
 
+    def _sigmoid_on_device(self, x: torch.Tensor, gate: torch.Tensor, out_dtype: torch.dtype | None) -> bool:
+        """Whether the fused kernel takes the sigmoid-gated norm of this call.
+
+        bf16 input (KDA) always did. fp32 input with an fp32 gate (qwen4_moe / qwen4_exp GDN: the core output
+        and z are fp32, the output is fp16) now does too, in gated_rms_norm.cu; before, every such call ran the
+        torch fallback (~6-8 kernels per GDN layer). CPU tensors and other dtypes keep the torch path.
+        """
+        if not (x.is_cuda and gate.is_cuda and x.is_contiguous() and gate.is_contiguous()):
+            return False
+        if x.dtype == torch.bfloat16:
+            return True
+        out = out_dtype or self.out_dtype or x.dtype
+        return (x.dtype == torch.float32 and gate.dtype == torch.float32
+                and out in (torch.float16, torch.float32)
+                and self.weight is not None and self.weight.dtype in (torch.float32, torch.bfloat16))
+
     @override
     def weights_numel(self):
         return self._numel
@@ -109,8 +125,8 @@ class GatedRMSNorm(Module):
         gate: torch.Tensor = None,
     ) -> torch.Tensor:
         gate_act = 1 if self.gate_activation == "sigmoid" else 0
-        if gate_act and not (x.dtype == torch.bfloat16 and x.is_contiguous() and gate.is_contiguous()):
-            # KDA torch fallback: strict-fp32 norm and weight, sigmoid gate after the norm
+        if gate_act and not self._sigmoid_on_device(x, gate, out_dtype):
+            # torch fallback: strict-fp32 norm and weight, sigmoid gate after the norm
             h = x.to(torch.float32)
             h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim = True) + self.rms_norm_eps)
             h = self.weight.to(torch.float32) * h

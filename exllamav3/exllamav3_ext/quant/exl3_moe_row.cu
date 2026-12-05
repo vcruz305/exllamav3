@@ -1,4 +1,4 @@
-// Device-only one-row MoE (silu_softcap EXL3 experts). See exl3_moe_row.cuh for the math and the entry points.
+// Device-only one-row MoE (silu or silu_softcap EXL3 experts). See exl3_moe_row.cuh for the math and the entry points.
 // Kernel structure follows exl3_mlin.cu (one block = 32 output columns of one linear, 8 warps split k, row 0 of the
 // mma A fragment is the input row, trellis decode via dq_dispatch, cp.async ring), with the per-block bitrate read
 // from a device table (switch on K inside the block; block-uniform, no divergence).
@@ -42,6 +42,7 @@ struct RowParams
     int* ctr_c;                 // (H/128)
     float cap_g, cap_u;
     int H, I, E, top_k, kmax;
+    int act_silu;               // 1: silu(g) * u (caps unused); 0: softcapped act_softcap_f
 };
 
 // Raw GEMV sums are rounded to fp16 once (the current path's interm_dtype = half contract: gate/up/down outputs are
@@ -57,6 +58,12 @@ __device__ __forceinline__ float4 round_h4(float4 v)
 __device__ __forceinline__ float act_softcap_f(float g, float u, float cg, float cu)
 {
     return tanhf(g / cg) * cg * (1.0f / (1.0f + __expf(-g))) * (tanhf(u / cu) * cu);
+}
+
+// silu(g) * u: the standard SwiGLU (Qwen3 / Qwen4 experts, no caps). The same expression silu_mul evaluates
+__device__ __forceinline__ float act_silu_f(float g, float u)
+{
+    return g * (1.0f / (1.0f + __expf(-g))) * u;
 }
 
 // One block: out32[0..31] = raw sums of columns [32 cb_blk, 32 cb_blk + 32) of x(1 x k) @ W(k x n), W decoded from the
@@ -257,7 +264,8 @@ __global__ void __launch_bounds__(THREADS) row_stage_a(const RowParams p)
     {
         const float g = sh_out[threadIdx.x];
         const float u = sh_out[128 + threadIdx.x];
-        p.act[(size_t) slot * p.I + chunk * 128 + threadIdx.x] = __float2half(act_softcap_f(g, u, p.cap_g, p.cap_u));
+        const float a = p.act_silu ? act_silu_f(g, u) : act_softcap_f(g, u, p.cap_g, p.cap_u);
+        p.act[(size_t) slot * p.I + chunk * 128 + threadIdx.x] = __float2half(a);
     }
     if (threadIdx.x == 0) p.ctr_a[slot * nch + chunk] = 0;
 }
@@ -363,17 +371,20 @@ ExlMoeRow::ExlMoeRow
     float cap_u_,
     at::Tensor gate_t_,
     c10::optional<at::Tensor> bias_f32_,
-    float route_scale_
+    float route_scale_,
+    int act_silu_,
+    bool route_std_
 )
 {
     H = H_; I = I_; E = E_; top_k = top_k_; cb = cb_;
     cap_g = cap_g_; cap_u = cap_u_; route_scale = route_scale_;
+    act_silu = act_silu_ ? 1 : 0; route_std = route_std_;
     TORCH_CHECK(H % 128 == 0 && I % 128 == 0 && (H / 16) % WARPS == 0 && (I / 16) % WARPS == 0,
                 "exl3_moe_row: H and I must be multiples of 128");
     TORCH_CHECK(H <= 4096 && I <= 4096, "exl3_moe_row: H, I <= 4096");
     TORCH_CHECK(top_k >= 1 && top_k <= MAX_SLOTS && top_k <= E, "exl3_moe_row: top_k out of range");
     TORCH_CHECK(cb >= 0 && cb <= 2, "exl3_moe_row: bad codebook");
-    TORCH_CHECK(cap_g > 0.f && cap_u > 0.f, "exl3_moe_row: caps must be positive");
+    TORCH_CHECK(act_silu || (cap_g > 0.f && cap_u > 0.f), "exl3_moe_row: caps must be positive");
     TORCH_CHECK(ptrs_.scalar_type() == at::kLong && ptrs_.numel() == 9 * E && ptrs_.is_contiguous(),
                 "exl3_moe_row: ptrs must be int64 (9, E)");
     TORCH_CHECK(kt_.scalar_type() == at::kInt && kt_.numel() == 3 * E && kt_.is_contiguous(),
@@ -392,6 +403,7 @@ ExlMoeRow::ExlMoeRow
     ptrs = ptrs_; kt = kt_; gate_t = gate_t_;
     bias = bias_f32_.has_value() ? bias_f32_.value() : at::Tensor();
     if (bias.defined()) TORCH_CHECK(bias.scalar_type() == at::kFloat && bias.numel() == E, "exl3_moe_row: bias must be fp32 (E)");
+    TORCH_CHECK(!(route_std && bias.defined()), "exl3_moe_row: the standard router takes no selection bias");
 
     const auto dev = gate_t_.device();
     const auto f32 = at::TensorOptions().dtype(at::kFloat).device(dev);
@@ -434,6 +446,7 @@ void ExlMoeRow::run_experts(const at::Tensor& y, const at::Tensor& sel_, const a
     p.cap_g = cap_g;
     p.cap_u = cap_u;
     p.H = H; p.I = I; p.E = E; p.top_k = top_k; p.kmax = kmax;
+    p.act_silu = act_silu;
 
     switch (cb)
     {
@@ -450,10 +463,21 @@ void ExlMoeRow::forward(const at::Tensor& y, at::Tensor out)
     const at::cuda::OptionalCUDAGuard device_guard(gate_t.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(y.numel() == H && y.scalar_type() == at::kHalf && y.is_contiguous(), "exl3_moe_row: y must be half (H)");
-    // Router: fp32 logits (fixed-order GEMV) and top-k with sigmoid scores, selection bias and normalised weights:
-    // the same two kernels the bsz = 1 routing_ds3 path runs (n_group = 1, topk_group = 1)
-    routing_gemv_f32(y.view({H}), gate_t, logits.view({E}));
-    routing_ds3_group(logits, bias.defined() ? c10::optional<at::Tensor>(bias) : c10::nullopt,
-                      sel, w, route_scale, ROUTING_ACT_SIGMOID, 1, 1);
+    if (route_std)
+    {
+        // Standard router (Qwen3 / Qwen4 MoE): fp32 projection, top-k on the fp32 logits, softmax over the selected
+        // logits (normalised over the selected set). The routing_std kernels of the bsz = 1 path; its gate argument
+        // is only shape-checked on the fp32 projection, so the (H, E) view of gate_t stands in for it
+        routing_std(y.view({1, H}), gate_t.t(), logits, sel, w, c10::nullopt,
+                    c10::optional<at::Tensor>(gate_t), c10::nullopt, c10::nullopt, c10::nullopt);
+    }
+    else
+    {
+        // Router: fp32 logits (fixed-order GEMV) and top-k with sigmoid scores, selection bias and normalised weights:
+        // the same two kernels the bsz = 1 routing_ds3 path runs (n_group = 1, topk_group = 1)
+        routing_gemv_f32(y.view({H}), gate_t, logits.view({E}));
+        routing_ds3_group(logits, bias.defined() ? c10::optional<at::Tensor>(bias) : c10::nullopt,
+                          sel, w, route_scale, ROUTING_ACT_SIGMOID, 1, 1);
+    }
     run_experts(y, sel.view({top_k}), w.view({top_k}), out);
 }

@@ -14,6 +14,9 @@ from exllamav3.modules.block_sparse_mlp import BlockSparseMLP, MAX_BSZN
 
 pytestmark = pytest.mark.nogpu
 
+# One-row MoE state as BlockSparseMLP.__init__ sets it (float32 stub rows never build the one-row path)
+ONE_ROW_STATE = dict(moe_row = None, moe_row_tried = False)
+
 
 def forward(layer, x, params):
     """The merged layout keeps the whole scheduling body in BlockSparseMLP._forward_rows;
@@ -52,7 +55,7 @@ def test_shared_schedule(rows, pending, tp, offload):
         events.append("tp")
 
     layer = SimpleNamespace(
-        alt_residual_channel = False, hidden_size = 4, expert_size = 4, bc = None,
+        **ONE_ROW_STATE, alt_residual_channel = False, hidden_size = 4, expert_size = 4, bc = None,
         router_pre_norm = None, routed_pre_norm = None, latent_in = None, latent_out = None,
         routing_gate = object(), routing_cfg = None,
         routing_fn = lambda *args: (torch.zeros(rows, 1, dtype = torch.long), torch.ones(rows, 1)),
@@ -90,7 +93,7 @@ def test_fused_shared_expert_is_not_run_twice():
         pytest.fail("shared expert was already evaluated by the fused path")
 
     layer = SimpleNamespace(
-        alt_residual_channel = False, hidden_size = 4, expert_size = 4,
+        **ONE_ROW_STATE, alt_residual_channel = False, hidden_size = 4, expert_size = 4,
         bc = SimpleNamespace(run_bszN = fused), bc_sh_exp = True,
         # Merged layout: _forward_rows probes the mixed-K coop decode kernels
         # (layer.coopmk) before the shared-expert merge; a real layer always

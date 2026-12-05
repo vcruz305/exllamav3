@@ -30,13 +30,20 @@ from .qwen4_exp_mtp import Qwen4ExpMTPModel
 # Qwen3.8-Flash-Next (qwen4_exp): Qwen3.5-MoE lineage with QSA sparse full-attention layers
 # (indexer-selected 4-token blocks over standard GQA), low-rank gated-residual hyper-connections
 # in place of input/post layernorms (4 fp32 streams, elementwise mixing), a sigmoid-gated GDN
-# output norm, and a PLE layer injecting hashed n-gram embeddings (51.2B-row table, streamed
-# from disk by default) into the stream stack ahead of one early layer. No final model norm:
-# the combine-less hyper_connection_mixer collapses the streams before the head.
+# output norm, and a PLE layer injecting hashed n-gram embeddings (a hashed row table, streamed
+# from disk by default; 160,003,584 rows for Qwen4-35B-A3B) into the stream stack ahead of one
+# early layer. No final model norm: the combine-less hyper_connection_mixer collapses the streams
+# before the head. qwen4_moe (Qwen4-35B-A3B, qwen4_moe.py) shares this module and overrides only
+# the trunk model class, so the two checkpoints differ in config, not in code paths.
 
 
 class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
     arch_string = "Qwen4ExpForConditionalGeneration"
+
+    @classmethod
+    def text_model_class(cls):
+        """Trunk model class for this architecture. qwen4_moe overrides it (qwen4_moe.py)."""
+        return Qwen4ExpModel
 
     def __init__(
         self,
@@ -51,7 +58,7 @@ class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
         super().__init__(
             directory,
             "text_config",
-            Qwen4ExpModel,
+            self.text_model_class(),
             Qwen3VLVisionModel if has_vision else None,
             Qwen4ExpMTPModel,
             **kwargs

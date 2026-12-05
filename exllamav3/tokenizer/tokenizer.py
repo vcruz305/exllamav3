@@ -90,6 +90,10 @@ class Tokenizer:
 
         # Files
         self.path_tokenizer_json = os.path.join(self.config.directory, "tokenizer.json")
+        if not os.path.exists(self.path_tokenizer_json):
+            compat_tok = os.path.join(self.config.directory, "tokenizer-compat", "tokenizer.json")
+            if os.path.exists(compat_tok):
+                self.path_tokenizer_json = compat_tok
         self.path_tokenizer_config_json = os.path.join(self.config.directory, "tokenizer_config.json")
         self.path_added_tokens_json = os.path.join(self.config.directory, "added_tokens.json")
         self.path_generation_config_json = os.path.join(self.config.directory, "generation_config.json")

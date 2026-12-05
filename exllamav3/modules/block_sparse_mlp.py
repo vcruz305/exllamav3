@@ -90,9 +90,9 @@ COOPMK_PLAN = int(os.environ.get("EXL3_COOPMK_PLAN", "3"))
 # off (the uniform-K layers then take the per-expert path again); EXL3_MOE_COOP_MIXEDK=0 turns off
 # CoopMK alone, and =1 forces it on any activation / GPU
 SOFTCAP_COOP = os.environ.get("EXL3_MOE_SOFTCAP_COOP", "1") != "0"
-# Device-only one-row MoE (exllamav3_ext/quant/exl3_moe_row.cu, ext.MoeRow): router, top-k and the softcapped experts
-# in one C++ call per layer, bitrates read on the device. Used for the one-row decode calls of silu_softcap layers
-# that qualify (_moe_row_setup, built on the first such call). EXL3_MOE_ROW=0 restores the previous paths.
+# Device-only one-row MoE (exllamav3_ext/quant/exl3_moe_row.cu, ext.MoeRow): router, top-k and the experts in one C++
+# call per layer, bitrates read on the device. Used for the one-row decode calls of silu / silu_softcap layers that
+# qualify (_moe_row_setup, built on the first such call). EXL3_MOE_ROW=0 restores the previous paths.
 MOE_ROW = os.environ.get("EXL3_MOE_ROW", "1") != "0"
 # Call arguments that take the general path (captures, all-expert or sensitivity passes, TP warmup, autosplit)
 _MOE_ROW_BLOCKERS = ("capture_qmaps", "capture_sens", "activate_all_experts", "autosplit_measure", "tp_warmup")
@@ -1047,22 +1047,34 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
 
     def _moe_row_setup(self):
-        """Bind the device-only one-row MoE (ext.MoeRow, exl3_moe_row.cu) to a silu_softcap layer that qualifies
-        (EXL3_MOE_ROW=1). Router, top-k and the experts run in one C++ call per row with the per-expert bitrates and
-        pointers read on the device. The layer keeps every other path (self.moe_row is None) when it does not
-        qualify: other activations, shared/latent/normed/offloaded/TP layers, or non-integer bitrates"""
+        """Bind the device-only one-row MoE (ext.MoeRow, exl3_moe_row.cu) to a silu or silu_softcap layer that qualifies
+        (EXL3_MOE_ROW=1). Router (DS3 or standard), top-k and the experts run in one C++ call per row with the per-expert
+        bitrates and pointers read on the device; the shared expert is added in _moe_row_forward. The layer keeps every
+        other path (self.moe_row is None) when it does not qualify: other activations, clamped silu, latent/normed/
+        offloaded/TP layers, per-expert router scales, or non-integer bitrates"""
         self.moe_row = None
         self.moe_row_out = None
         if not MOE_ROW or not hasattr(ext, "MoeRow"):
             return
-        if not (self.gated and self.activation_fn == "silu_softcap" and self.is_quantized):
+        if not (self.gated and self.activation_fn in ("silu_softcap", "silu") and self.is_quantized):
             return
-        if self.routing_fn is not routing_ds3 or self.routing_gate is None or self.routing_cfg is None:
+        # silu takes no caps: a layer with a gate / up clamp keeps the general path
+        if self.activation_fn == "silu" and (self.act_limit or self.act_limit2):
+            return
+        std = self.routing_fn is routing_std
+        if not (std or self.routing_fn is routing_ds3) or self.routing_gate is None or self.routing_cfg is None:
             return
         if (self.router_pre_norm or self.routed_pre_norm or self.routed_post_norm or self.latent_in is not None
-                or self.latent_out is not None or self.shared_experts or self.cpu_split_first is not None
+                or self.latent_out is not None or self.cpu_split_first is not None
                 or self.cpu_offload or self.routing_device is not None or self.tp_reduce
                 or getattr(self, "alt_residual_channel", False)):
+            return
+        # Shared expert: the routed sum comes from the kernel, the shared expert is added as the general path adds it
+        # (_moe_row_forward): a GatedMLP, sigmoid-gated by an fp16 shared_gate when there is one
+        if self.shared_experts and not (
+            isinstance(self.shared_experts, GatedMLP) and self.shared_experts_post_norm is None and
+            (self.shared_gate is None or (self.shared_gate.quant_type == "fp16" and self.shared_gate.inner.bias is None))
+        ):
             return
         E = self.num_experts
         if self.num_local_experts != E or len(self.gates) != E or len(self.ups) != E or len(self.downs) != E:
@@ -1082,14 +1094,24 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 or self.downs[0].in_features != I or self.ups[0].out_features != I or H % 128 or I % 128):
             return
         cfg = self.routing_cfg
-        if cfg.n_group != 1 or cfg.topk_group != 1:
-            return
-        # Same lazy builds routing_ds3 does on its first call (the setup runs on the first decode row, after the
-        # deferred weights are materialised; cloning at load time captured stale tensors)
+        if std:
+            # routing_std applies neither a selection bias nor a per-expert scale; a layer with one keeps the general path
+            if cfg.per_expert_scale is not None:
+                return
+            # The one-row router projects in fp32 (routing_proj_f32). Only fp32-logit routers take the same
+            # arithmetic as their bsz = 1 routing_std call (qwen4_exp: router_dtype float)
+            if cfg.logits_dtype != torch.float:
+                return
+            bias = None
+        else:
+            if cfg.n_group != 1 or cfg.topk_group != 1:
+                return
+            # Same lazy builds routing_ds3 does on its first call (the setup runs on the first decode row, after the
+            # deferred weights are materialised; cloning at load time captured stale tensors)
+            if cfg.e_score_bias_f32 is None and cfg.e_score_correction_bias is not None:
+                cfg.e_score_bias_f32 = cfg.e_score_correction_bias.float().contiguous()
+            bias = cfg.e_score_bias_f32
         gate_t = _gate_t(cfg)
-        if cfg.e_score_bias_f32 is None and cfg.e_score_correction_bias is not None:
-            cfg.e_score_bias_f32 = cfg.e_score_correction_bias.float().contiguous()
-        bias = cfg.e_score_bias_f32
         dev = self.device
         ptrs = torch.tensor(
             [[[l.inner.trellis.data_ptr() for l in ls], [l.inner.suh.data_ptr() for l in ls],
@@ -1101,16 +1123,30 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.moe_row = ext.MoeRow(
             H = H, I = I, E = E, top_k = self.num_experts_per_tok, ptrs = ptrs, kt = kt, cb = cb,
             cap_g = float(self.act_limit), cap_u = float(self.act_limit2), gate_t = gate_t,
-            bias_f32 = bias, route_scale = float(cfg.routed_scaling_factor))
+            bias_f32 = bias,
+            route_scale = float(cfg.routed_scaling_factor) if cfg.routed_scaling_factor is not None else 1.0,
+            act_silu = self.activation_fn == "silu", route_std = std)
         self.moe_row_out = torch.empty((1, H), dtype = torch.float, device = dev)
-        print(f" -- Device-only one-row MoE in {self.key}: E {E}, top-{self.num_experts_per_tok}, "
-              f"n_group {cfg.n_group} topk_group {cfg.topk_group} scale {float(cfg.routed_scaling_factor)}, "
+        print(f" -- Device-only one-row MoE in {self.key}: {self.activation_fn}, "
+              f"{'std' if std else 'ds3'} router, E {E}, top-{self.num_experts_per_tok}, "
+              f"shared {'yes' if self.shared_experts else 'no'}, "
               f"K {int(kt.min())}..{int(kt.max())}, codebook {'mcg' if mcg else 'mul1'}")
 
-    def _moe_row_forward(self, x: torch.Tensor):
-        """One row through ext.MoeRow (routing included): one C++ call, fp32 routed sum into moe_row_out"""
-        self.moe_row.forward(x.view(-1), self.moe_row_out)
-        return self.moe_row_out.view(x.shape[:-1] + (self.expert_size,))
+    def _moe_row_forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+        """One row through ext.MoeRow (routing included): one C++ call, fp32 routed sum into moe_row_out. The shared
+        expert is added the way the general path adds it: sigmoid-gated by shared_gate when there is one. Returns a view
+        of a static buffer (as out_bszn on the general path): consume it before the next call on this layer"""
+        mr, out = self.moe_row, self.moe_row_out
+        assert mr is not None and out is not None  # both built in _moe_row_setup
+        mr.forward(x.view(-1), out)
+        if self.shared_experts:
+            y = self.shared_experts.forward(x, params).float().reshape(1, -1)
+            if self.shared_gate:
+                ext.add_sigmoid_gate_proj(y, x.reshape(1, -1), out, self.shared_gate.inner.weight)
+            else:
+                out += y
+        out = out.view(x.shape[:-1] + (self.expert_size,))
+        return out if out_dtype is None else out.to(out_dtype)
 
 
     def _coopmk_forward(self, y, selected_experts, routing_weights, eshape):
@@ -1448,7 +1484,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             self._moe_row_setup()
         if (self.moe_row is not None and x.numel() == self.hidden_size and x.dtype == torch.half
                 and x.is_contiguous() and not any(k in params for k in _MOE_ROW_BLOCKERS)):
-            return self._moe_row_forward(x)
+            return self._moe_row_forward(x, params, out_dtype)
 
         if self.alt_residual_channel:
             y = params["residual"].view(-1, self.hidden_size)

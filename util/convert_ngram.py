@@ -3,15 +3,16 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import argparse
 import torch
 
-from exllamav3.conversion.ngram import quantize_ngram_table, NgramTableReader, ROW_DIM, words_per_row
+from exllamav3.conversion.ngram import quantize_ngram_table, NgramTableReader, NgramSource, words_per_row
 
 """
 Standalone quantizer for hashed n-gram embedding tables (Qwen3.8-Flash-Next ple_embedding).
 
-Quantizes every row of the table as a 160-D tail-biting trellis ring (mul1 codebook, per-row fp16
+Quantizes every row of the table as a row_dim-D tail-biting trellis ring (mul1 codebook, per-row fp16
 scale, per-hash-head bias vector) into a single ngram_embedding.safetensors file that the model's
-embedding module can either preload or stream rows from at runtime. Storage is 160*K + 16 bits per
-row. convert_model.py can reuse the same routine, or skip it when this file is supplied.
+embedding module can either preload or stream rows from at runtime. row_dim is read from the source
+table (128 for qwen4_moe, 160 for the Flash-Next family). Storage is row_dim*K + 16 bits per row.
+convert_model.py can reuse the same routine, or skip it when this file is supplied.
 
 Example:
     python util/convert_ngram.py \
@@ -57,6 +58,7 @@ def main():
 
     if args.cs_search < 1:
         parser.error("cs_search must be >= 1")
+    row_dim = NgramSource(args.in_dir).row_dim
     stats = quantize_ngram_table(
         model_dir = args.in_dir,
         out_path = args.out_file,
@@ -69,8 +71,8 @@ def main():
         bias_sample_rows = args.bias_sample_rows,
         resume = args.resume,
     )
-    bpw = (16 + ROW_DIM * args.ngram_bits) / ROW_DIM
-    print(f" -- effective bpw: {bpw:.3f} ({words_per_row(args.ngram_bits)} words/row)")
+    bpw = (16 + row_dim * args.ngram_bits) / row_dim
+    print(f" -- effective bpw: {bpw:.3f} ({words_per_row(args.ngram_bits, row_dim)} words/row, row_dim {row_dim})")
 
     if args.verify_rows:
         print(f" -- verifying {args.verify_rows} random rows against source")

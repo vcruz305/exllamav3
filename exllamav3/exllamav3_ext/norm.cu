@@ -72,6 +72,15 @@ __device__ inline void read_float4(float4& f4, const float4* addr)
     READ128(f4, addr);
 }
 
+// One group of 4 input elements of the gated norm: bf16 (KDA / Mamba2 paths) or fp32 (qwen4 GDN core output).
+// The element values are widened to fp32 before any arithmetic, so both forms share one reduction.
+template <typename input_t>
+__device__ __forceinline__ void read_gated_input4(float4& f4, const input_t* row, const int column)
+{
+    if constexpr (std::is_same_v<input_t, float>) read_float4(f4, ((const float4*) row) + column);
+    else                                          read_bfloat164(f4, ((const bfloat164*) row) + column);
+}
+
 __device__ inline void write_half4(const float4& f4, half4* addr)
 {
     half4 h4
@@ -500,11 +509,11 @@ void rms_norm_res_in
 }
 
 
-template <int num_threads, typename output_t, typename weight_t, typename gate_t>
+template <int num_threads, typename input_t, typename output_t, typename weight_t, typename gate_t>
 __global__ __launch_bounds__(num_threads)
 void gated_rms_norm_kernel
 (
-    const bfloat16* __restrict__ x,
+    const input_t* __restrict__ x,
     const weight_t* __restrict__ w,
     output_t* __restrict__ y,
     const gate_t* __restrict__ g,
@@ -537,7 +546,7 @@ void gated_rms_norm_kernel
     for (int column = t; column < columns; column += num_threads)
     {
         float4 x4;
-        read_bfloat164(x4, ((const bfloat164*) (x + row_off)) + column);
+        read_gated_input4(x4, x + row_off, column);
         if (gate_first)
         {
             float4 g4;
@@ -562,7 +571,7 @@ void gated_rms_norm_kernel
         float4 w4;
         float4 g4;
 
-        read_bfloat164(x4, ((const bfloat164*) (x + row_off)) + column);
+        read_gated_input4(x4, x + row_off, column);
         if constexpr (weight_bf16) read_bfloat164(w4, ((const bfloat164*) w_row) + column);
         else                       read_float4   (w4, ((const float4*)    w_row) + column);
         if constexpr (gate_fp32)   read_float4   (g4, ((const float4*)    (g + row_off)) + column);
@@ -604,7 +613,7 @@ void gated_rms_norm_kernel
 
 /*
 Compute RMSNorm: y = x * w / sqrt(row_mean(x * x) + epsilon) * act(g), act = silu or sigmoid
-- bfloat16 input only, half/float output
+- bfloat16 or float32 input (fp32 is the qwen4 sigmoid GDN norm: it used to take a torch fallback), half/float output
 - w_groups > 1: w holds w_groups weight rows of size dim, selected by (row % w_groups). Used for
   Mamba2 group norm where the norm spans dim channels but the weight covers the full inner dim
 - gate_first: y = norm(x * silu(g)) * w instead of norm(x) * w * silu(g) (Mamba2 style)
@@ -695,6 +704,15 @@ void gated_rms_norm_gr
     else __(kBFloat16, bfloat16, kBFloat16, bfloat16, kHalf,  half,  kFloat,    float,    false, NUM_THREADS)
     else __(kBFloat16, bfloat16, kBFloat16, bfloat16, kFloat, float, kFloat,    float,    true,  32         )
     else __(kBFloat16, bfloat16, kBFloat16, bfloat16, kFloat, float, kFloat,    float,    false, NUM_THREADS)
+    // fp32 input (qwen4 GDN core output, fp32 gate): sigmoid gate in the fused kernel instead of the torch fallback
+    else __(kFloat,    float,    kBFloat16, bfloat16, kHalf,  half,  kFloat,    float,    true,  32         )
+    else __(kFloat,    float,    kBFloat16, bfloat16, kHalf,  half,  kFloat,    float,    false, NUM_THREADS)
+    else __(kFloat,    float,    kBFloat16, bfloat16, kFloat, float, kFloat,    float,    true,  32         )
+    else __(kFloat,    float,    kBFloat16, bfloat16, kFloat, float, kFloat,    float,    false, NUM_THREADS)
+    else __(kFloat,    float,    kFloat,    float,    kHalf,  half,  kFloat,    float,    true,  32         )
+    else __(kFloat,    float,    kFloat,    float,    kHalf,  half,  kFloat,    float,    false, NUM_THREADS)
+    else __(kFloat,    float,    kFloat,    float,    kFloat, float, kFloat,    float,    true,  32         )
+    else __(kFloat,    float,    kFloat,    float,    kFloat, float, kFloat,    float,    false, NUM_THREADS)
 
     else TORCH_CHECK(false, "gated_rms_norm: Invalid datatypes for input/output");
     #undef __

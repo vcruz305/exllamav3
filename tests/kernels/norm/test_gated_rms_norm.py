@@ -241,3 +241,23 @@ def test_gated_rms_norm_empty(device, case):
             ext.gated_rms_norm(x, torch.empty(0, device = device), torch.empty(4, 128, dtype = torch.half, device = device),
                                x.clone(), 1e-6, 0.0, 0, False, 0)
     assert_device_ok(device)
+
+
+@pytest.mark.parametrize("w_dtype", [torch.float, torch.bfloat16])
+@pytest.mark.parametrize("y_dtype", [torch.half, torch.float])
+@pytest.mark.parametrize("dim", [128, 1024])
+@torch.inference_mode()
+def test_gated_rms_norm_fp32_input_sigmoid(device, w_dtype, y_dtype, dim):
+    # qwen4_moe / qwen4_exp GDN output norm: fp32 core output, fp32 gate, sigmoid. This path used to run the torch
+    # fallback in gated_rmsnorm.py; it now runs the fused kernel (dispatch in gated_rmsnorm.py _sigmoid_on_device)
+    rows = 37
+    torch.manual_seed(dim)
+    x = (torch.randn(rows, dim, device = device) * 3).float()
+    g = (torch.randn(rows, dim, device = device) * 2).float()
+    w = (torch.randn(dim, device = device) * 0.5 + 1.0).to(w_dtype)
+    y = torch.empty(rows, dim, dtype = y_dtype, device = device)
+    x0, g0 = x.clone(), g.clone()
+    ext.gated_rms_norm(x, w, y, g, 1e-6, 0.0, 1, False, 1)
+    ref = reference(x, w, g, 1e-6, 0.0, 1, False, 1)
+    torch.testing.assert_close(y.double(), ref, **TOL[y_dtype])
+    assert torch.equal(x, x0) and torch.equal(g, g0), "inputs modified"

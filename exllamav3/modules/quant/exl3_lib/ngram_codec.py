@@ -8,7 +8,7 @@ pattern, the remaining words hold the dim * K bit ring bitstream where stream bi
 [i*K, (i+1)*K) are the low K bits of position i's 16-bit trellis state. The state's higher bits
 are the symbols of the preceding positions, K bits each (mod dim).
 
-N-gram rows are a single 160-wide ring with a per-hash-head bias vector:
+N-gram rows are a single ring of row_dim elements (160 for Flash-Next, 128 for qwen4_moe) with a per-hash-head bias:
 
     row[i] = decode_mul1(state_i) * scale + head_bias[head]
 
@@ -22,7 +22,9 @@ trellis sees are near Gaussian whatever the table's own statistics:
 from __future__ import annotations
 import torch
 
-ROW_DIM = 160       # n-gram row
+ROW_DIM = 160       # n-gram row width of the Flash-Next family (default kept for existing importers).
+                    # The width is a per-table property (ple_embed_dim / heads: 128 for qwen4_moe), so new
+                    # code passes dim explicitly instead of reading this constant
 GROUP_DIM = 256     # token embedding group
 MUL1 = 0x83DCD12D
 
@@ -33,6 +35,15 @@ def words_per_row(K: int, dim: int = ROW_DIM) -> int:
 
 def ring_dim(words: int, K: int) -> int:
     return (words - 1) * 16 // K
+
+
+def check_row_dim(dim: int, K: int = 1) -> None:
+    """Reject ring widths the trellis decoder cannot run. ngram.cu runs one thread per element with
+    dim <= MAX_RING_DIM (256) and needs whole u16 words, so dim must be a multiple of 16 in [16, 256]."""
+    if not 1 <= K <= 8:
+        raise ValueError(f"K={K} must be in 1..8")
+    if dim < 16 or dim > 256 or dim % 16:
+        raise ValueError(f"n-gram row width {dim} must be a multiple of 16 in [16, 256]")
 
 
 def mul1_codebook(device) -> torch.Tensor:

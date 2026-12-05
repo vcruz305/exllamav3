@@ -5,7 +5,7 @@ from ..model.config import Config
 from ..ext import exllamav3_ext as ext
 from . import Module
 from .row_table import RowTable, PREFETCH_MIN_TOKENS
-from .quant.exl3_lib.ngram_codec import ROW_DIM, mul1_codebook, dequant_rows, words_per_row
+from .quant.exl3_lib.ngram_codec import mul1_codebook, dequant_rows, words_per_row, check_row_dim
 
 """
 Hashed n-gram embedding table (Qwen3.8-Flash-Next ple_embedding and kin): maps each token position
@@ -174,9 +174,12 @@ class NGramEmbedding(Module):
     def _set_table(self, table: RowTable, quantized: bool):
         self.table = table
         self.num_rows = table.num_rows
-        self.K = (table.row_words - 1) * 16 // ROW_DIM if quantized else None
-        assert table.row_words == (words_per_row(self.K) if quantized else self.head_dim)
-        assert not quantized or self.head_dim == ROW_DIM, f"expected {ROW_DIM}-D embedding rows, got {self.head_dim}"
+        # The n-gram row width is this module's per-head width (ple_embed_dim / heads): 160 for the
+        # Flash-Next family, 128 for qwen4_moe. K follows from the stored words: words = 1 + dim * K / 16
+        self.K = (table.row_words - 1) * 16 // self.head_dim if quantized else None
+        assert table.row_words == (words_per_row(self.K, self.head_dim) if quantized else self.head_dim)
+        if quantized:
+            check_row_dim(self.head_dim, self.K)
 
     @override
     def unload(self):
@@ -202,7 +205,7 @@ class NGramEmbedding(Module):
 
     @override
     def weights_numel(self):
-        return self.num_rows * ROW_DIM
+        return self.num_rows * self.head_dim
 
     def tp_export(self, plan, producer):
         """
@@ -250,7 +253,7 @@ class NGramEmbedding(Module):
         return module
 
     def fetch_rows(self, uids: torch.Tensor, out_dtype: torch.dtype = torch.half) -> torch.Tensor:
-        """Unique row indices (any device) -> decoded (N, 160) rows on the module's device.
+        """Unique row indices (any device) -> decoded (N, head_dim) rows on the module's device.
         Reference form of the row pipeline (torch codec); forward() runs the fast path."""
         raw = self.table.fetch(uids.to("cpu", torch.int64)).to(self.device)
         if self.K:
@@ -308,7 +311,7 @@ class NGramEmbedding(Module):
         uids, inverse = torch.unique(flat, return_inverse = True)
         rows = self.fetch_rows(uids, out_dtype or self.out_dtype or torch.half)
         out = rows[inverse.to(self.device)]
-        return out.view(bsz, seq_len, H * ROW_DIM)
+        return out.view(bsz, seq_len, H * self.head_dim)
 
     def forward_reference(self, x: torch.Tensor, params: dict,
                           out_dtype: torch.dtype | None = None) -> torch.Tensor:
@@ -342,7 +345,7 @@ class NGramEmbedding(Module):
                 rows = (rows.view(U, s.shape[1], -1) * s.unsqueeze(-1)).view(U, -1)
             return rows
         heads = pin.heads[:U].to(packed.device, non_blocking = True)
-        rows = torch.empty((U, ROW_DIM), dtype = torch.half, device = packed.device)
+        rows = torch.empty((U, self.head_dim), dtype = torch.half, device = packed.device)
         ext.ngram_dequant(packed, self.K, heads, self.head_bias, rows, False)
         return rows
 
